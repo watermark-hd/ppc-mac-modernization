@@ -62,9 +62,18 @@ static NSDictionary *EnglishTranslations(void)
             @"Share Name", UTF8("共有名"),
             @"Password", UTF8("パスワード"),
             @"Connect", UTF8("接続"),
-            @"▲ Up", UTF8("▲ 上へ"),
+            UTF8("▲ Up"), UTF8("▲ 上へ"), /* @"..."に非ASCIIを直書きするとgcc 4.0で化ける */
             @"Connect in Finder", UTF8("Finderに接続"),
             @"Share This Mac (as NAS)...", UTF8("このMacを共有(NAS化)..."),
+            @"Server:", UTF8("サーバー:"),
+            @"Share:", UTF8("共有名:"),
+            @"e.g. 192.168.1.10 or nas.local", UTF8("例: 192.168.1.10 または nas.local"),
+            @"Options...", UTF8("オプション..."),
+            @"Share This Mac...", UTF8("このMacを共有..."),
+            @"Connection Options", UTF8("接続オプション"),
+            @"Require SMB3 encryption", UTF8("SMB3暗号化を必須にする"),
+            @"Only connect if the share encrypts all traffic. Shares that don't support SMB3 encryption will be refused.",
+              UTF8("通信をすべて暗号化できる共有にだけ接続します。SMB3暗号化に対応していない共有には接続できなくなります。"),
             @"Name", UTF8("名前"),
             @"Kind", UTF8("種類"),
             @"Size", UTF8("サイズ"),
@@ -115,6 +124,17 @@ static NSDictionary *EnglishTranslations(void)
             @"Stop Sharing", UTF8("共有停止"),
             @"Start Sharing", UTF8("共有開始"),
             @"Windows Connection Guide", UTF8("Windows用接続ガイド"),
+            @"Share This Mac", UTF8("このMacを共有"),
+            @"Folders to share:", UTF8("共有するフォルダ:"),
+            @"Encrypt with HTTPS", UTF8("HTTPSで暗号化する"),
+            @"Sharing (%d folders)", UTF8("共有中(%d フォルダ)"),
+            @"Not sharing", UTF8("停止中"),
+            @"From a Mac, enter this address in Finder's \"Connect to Server\" (Cmd-K). You'll be asked for the username and password above.",
+              UTF8("Macからは、Finderの「サーバへ接続」(⌘K)にこのアドレスを入力します。上のユーザー名とパスワードを聞かれます。"),
+            @"Use only on your home network. Don't expose it to the internet (for example by opening ports on your router).",
+              UTF8("LAN内でのみ使ってください。ルーターのポート開放などで、インターネットに公開しないでください。"),
+            @"Use only on your home network. Without HTTPS, the password is sent unencrypted. Don't expose it to the internet.",
+              UTF8("LAN内でのみ使ってください。HTTPSを使わない場合、パスワードは暗号化されずに送られます。インターネットに公開しないでください。"),
             @"Stopping...", UTF8("停止中..."),
             @"Please add at least one shared folder", UTF8("共有フォルダを1つ以上追加してください"),
             @"Please enter a username and password", UTF8("ユーザー名とパスワードを入力してください"),
@@ -216,6 +236,38 @@ static int CompareEntries(id a, id b, void *context)
         r = (int)[[a objectForKey:@"name"] caseInsensitiveCompare:[b objectForKey:@"name"]];
     }
     return s->ascending ? r : -r;
+}
+
+/* 入力欄の左に置く、右揃えのラベル(HIGの並べ方)。autoreleaseで返す */
+static NSTextField *AQMakeFormLabel(NSString *text, NSRect frame, unsigned int autoresizingMask)
+{
+    NSTextField *label = [[NSTextField alloc] initWithFrame:frame];
+    [label setEditable:NO];
+    [label setSelectable:NO];
+    [label setBezeled:NO];
+    [label setDrawsBackground:NO];
+    [label setAlignment:NSRightTextAlignment];
+    [label setStringValue:text];
+    [label setAutoresizingMask:autoresizingMask];
+    return [label autorelease];
+}
+
+/* 現在地の表示。「ダウンロード ▸ Photos ▸ 2026」の形にする
+   (以前の「/ダウンロード/Photos」より、どこにいるかが読み取りやすい) */
+static NSString *AQBreadcrumb(NSString *share, NSString *path)
+{
+    NSMutableArray *parts = [NSMutableArray array];
+    if ([share length] > 0) {
+        [parts addObject:share];
+    }
+    NSEnumerator *e = [[path componentsSeparatedByString:@"/"] objectEnumerator];
+    NSString *part;
+    while ((part = [e nextObject])) {
+        if ([part length] > 0) {
+            [parts addObject:part];
+        }
+    }
+    return [parts componentsJoinedByString:UTF8(" \xE2\x96\xB8 ")];
 }
 
 static NSString *FormatSize(unsigned long long size, BOOL isDir)
@@ -638,8 +690,21 @@ static NSString *AQURLEncode(NSString *s)
 - (void)applicationDidFinishLaunching:(NSNotification *)note
 {
     entries = [[NSMutableArray alloc] init];
-    sortColumnId = [@"name" retain];
-    sortAscending = YES;
+    /* 並べ替えは前回の指定を使う。初めての起動では「更新日時の新しい順」
+       (転送したファイルがすぐ上に見え、送れたかどうかが分かりやすいため。
+       依頼者の判断) */
+    {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        NSString *savedSort = [d stringForKey:@"AquaLinkSortColumn"];
+        if ([savedSort isEqualToString:@"name"] || [savedSort isEqualToString:@"size"] ||
+            [savedSort isEqualToString:@"date"]) {
+            sortColumnId = [savedSort retain];
+            sortAscending = [d boolForKey:@"AquaLinkSortAscending"];
+        } else {
+            sortColumnId = [@"date" retain];
+            sortAscending = NO;
+        }
+    }
     currentPath = [@"" retain];
     smb2Lock = [[NSLock alloc] init];
     mounted = NO;
@@ -736,73 +801,70 @@ static NSString *AQURLEncode(NSString *s)
     [NSApp setMainMenu:menubar];
 
     /* --- ウィンドウ --- */
-    /* 接続欄の上にラベル行を追加したため、旧レイアウト(高さ450)より22px高くする。
-       ラベル行・接続欄行は新しい高さ(h)基準、それより下の要素は旧来の高さ(oldH)基準のまま
-       絶対位置を変えずに済ませている。 */
-    float oldH = 450;
-    NSRect frame = NSMakeRect(100, 100, 700, oldH + 22);
+    /* [2026-11-30 UI見直し] 配置はAppleのHIG(Aqua)の数値に合わせる:
+       外側の余白20px、ラベルは右揃えで入力欄の左、入力欄の高さ22px、
+       行間8px、押しボタンは枠32px(見た目は21px。枠の左右6pxは影なので、
+       見た目の端をそろえるため枠を6pxはみ出させる)。
+       上から: 接続欄(2行×2列) → オプション/接続 → 区切り線 →
+       上へ/現在地/Finderに接続 → 一覧 → 件数/このMacを共有 */
+    NSRect frame = NSMakeRect(100, 100, 700, 520);
     window = [[NSWindow alloc] initWithContentRect:frame
                                           styleMask:(NSTitledWindowMask | NSClosableWindowMask |
                                                       NSMiniaturizableWindowMask | NSResizableWindowMask)
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
     [window setTitle:@"AquaLink"];
+    [window setMinSize:NSMakeSize(620, 400)];
     /* 終了を中止した時に閉じたウィンドウを再表示するため、閉じても解放しない */
     [window setReleasedWhenClosed:NO];
 
     NSView *content = [window contentView];
     float h = frame.size.height;
     float w = frame.size.width;
+    const float margin = 20;
+    const float pushInset = 6;      /* 押しボタンの枠と見た目の差(片側) */
+    const float labelW = 90;        /* 左列ラベルの幅(英語の"Username:"も収まる) */
+    const float rightLabelW = 80;
+    const float leftFieldX = margin + labelW + 8;
+    const float leftFieldW = 240;
+    const float rightLabelX = leftFieldX + leftFieldW + 12;
+    const float rightFieldX = rightLabelX + rightLabelW + 8;
+    const float rightFieldW = w - margin - rightFieldX;
+    const float row1Y = h - margin - 22;
+    const float row2Y = row1Y - 22 - 8;
 
     [self loadBookmarks];
 
     NSString *savedUser = [[NSUserDefaults standardUserDefaults] stringForKey:@"AquaLinkLastUsername"];
     NSString *savedShare = [[NSUserDefaults standardUserDefaults] stringForKey:@"AquaLinkLastShare"];
 
-    /* ラベル行(ユーザー名/アドレス/共有名/パスワードの取り違え防止のため常時表示) */
-    NSFont *captionFont = [NSFont systemFontOfSize:9];
+    /* 接続欄。「どこに(サーバー・共有名) → 誰として(ユーザー名・パスワード)」の順。
+       右列は幅だけウィンドウに合わせて伸びる */
+    [content addSubview:AQMakeFormLabel(L("サーバー:"), NSMakeRect(margin, row1Y + 3, labelW, 17), NSViewMinYMargin)];
+    [content addSubview:AQMakeFormLabel(L("共有名:"), NSMakeRect(rightLabelX, row1Y + 3, rightLabelW, 17), NSViewMinYMargin)];
+    [content addSubview:AQMakeFormLabel(L("ユーザー名:"), NSMakeRect(margin, row2Y + 3, labelW, 17), NSViewMinYMargin)];
+    [content addSubview:AQMakeFormLabel(L("パスワード:"), NSMakeRect(rightLabelX, row2Y + 3, rightLabelW, 17), NSViewMinYMargin)];
 
-    NSTextField *userCaption = [[NSTextField alloc] initWithFrame:NSMakeRect(10, h - 16, 90, 14)];
-    [userCaption setEditable:NO];
-    [userCaption setBezeled:NO];
-    [userCaption setDrawsBackground:NO];
-    [userCaption setFont:captionFont];
-    [userCaption setTextColor:[NSColor grayColor]];
-    [userCaption setStringValue:L("ユーザー名")];
-    [content addSubview:userCaption];
-    [userCaption release];
+    urlField = [[NSComboBox alloc] initWithFrame:NSMakeRect(leftFieldX, row1Y - 1, leftFieldW + 3, 26)];
+    [urlField setStringValue:@""];
+    [urlField setUsesDataSource:YES];
+    [urlField setDataSource:self];
+    [urlField setDelegate:self];
+    [urlField setCompletes:NO];
+    [[urlField cell] setPlaceholderString:L("例: 192.168.1.10 または nas.local")];
+    [urlField setAutoresizingMask:(NSViewMinYMargin)];
+    [content addSubview:urlField];
+    [urlField release];
 
-    NSTextField *addressCaption = [[NSTextField alloc] initWithFrame:NSMakeRect(105, h - 16, 190, 14)];
-    [addressCaption setEditable:NO];
-    [addressCaption setBezeled:NO];
-    [addressCaption setDrawsBackground:NO];
-    [addressCaption setFont:captionFont];
-    [addressCaption setTextColor:[NSColor grayColor]];
-    [addressCaption setStringValue:L("アドレス(smb://は不要)")];
-    [content addSubview:addressCaption];
-    [addressCaption release];
+    shareField = [[NSTextField alloc] initWithFrame:NSMakeRect(rightFieldX, row1Y, rightFieldW, 22)];
+    if ([savedShare length] > 0) {
+        [shareField setStringValue:savedShare];
+    }
+    [shareField setAutoresizingMask:(NSViewWidthSizable | NSViewMinYMargin)];
+    [content addSubview:shareField];
+    [shareField release];
 
-    NSTextField *shareCaption = [[NSTextField alloc] initWithFrame:NSMakeRect(300, h - 16, 110, 14)];
-    [shareCaption setEditable:NO];
-    [shareCaption setBezeled:NO];
-    [shareCaption setDrawsBackground:NO];
-    [shareCaption setFont:captionFont];
-    [shareCaption setTextColor:[NSColor grayColor]];
-    [shareCaption setStringValue:L("共有名")];
-    [content addSubview:shareCaption];
-    [shareCaption release];
-
-    NSTextField *passwordCaption = [[NSTextField alloc] initWithFrame:NSMakeRect(415, h - 16, 110, 14)];
-    [passwordCaption setEditable:NO];
-    [passwordCaption setBezeled:NO];
-    [passwordCaption setDrawsBackground:NO];
-    [passwordCaption setFont:captionFont];
-    [passwordCaption setTextColor:[NSColor grayColor]];
-    [passwordCaption setStringValue:L("パスワード")];
-    [content addSubview:passwordCaption];
-    [passwordCaption release];
-
-    usernameField = [[NSTextField alloc] initWithFrame:NSMakeRect(10, h - 40, 90, 22)];
+    usernameField = [[NSTextField alloc] initWithFrame:NSMakeRect(leftFieldX, row2Y, leftFieldW, 22)];
     if ([savedUser length] > 0) {
         [usernameField setStringValue:savedUser];
     }
@@ -810,26 +872,11 @@ static NSString *AQURLEncode(NSString *s)
     [content addSubview:usernameField];
     [usernameField release];
 
-    urlField = [[NSComboBox alloc] initWithFrame:NSMakeRect(105, h - 40, 190, 22)];
-    [urlField setStringValue:@""];
-    [urlField setUsesDataSource:YES];
-    [urlField setDataSource:self];
-    [urlField setDelegate:self];
-    [urlField setCompletes:NO];
-    [urlField setAutoresizingMask:(NSViewMinYMargin)];
-    [content addSubview:urlField];
-    [urlField release];
-
-    shareField = [[NSTextField alloc] initWithFrame:NSMakeRect(300, h - 40, 110, 22)];
-    if ([savedShare length] > 0) {
-        [shareField setStringValue:savedShare];
-    }
-    [shareField setAutoresizingMask:(NSViewMinXMargin | NSViewMinYMargin)];
-    [content addSubview:shareField];
-    [shareField release];
-
-    passwordField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(415, h - 40, 110, 22)];
-    [passwordField setAutoresizingMask:(NSViewMinXMargin | NSViewMinYMargin)];
+    passwordField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(rightFieldX, row2Y, rightFieldW, 22)];
+    [passwordField setAutoresizingMask:(NSViewWidthSizable | NSViewMinYMargin)];
+    /* 最後の欄でReturnを押したら接続する */
+    [passwordField setTarget:self];
+    [passwordField setAction:@selector(connectAction:)];
     [content addSubview:passwordField];
     [passwordField release];
 
@@ -839,7 +886,9 @@ static NSString *AQURLEncode(NSString *s)
         [self autofillFromBookmarkAtIndex:0];
     }
 
-    connectButton = [[NSButton alloc] initWithFrame:NSMakeRect(530, h - 42, 100, 26)];
+    /* オプション…/接続。右端を入力欄の右端にそろえる */
+    const float buttonRowY = row2Y - 12 - 32 + 4;
+    connectButton = [[NSButton alloc] initWithFrame:NSMakeRect(w - margin + pushInset - 110, buttonRowY, 110, 32)];
     [connectButton setTitle:L("接続")];
     [connectButton setBezelStyle:NSRoundedBezelStyle];
     [connectButton setTarget:self];
@@ -848,37 +897,34 @@ static NSString *AQURLEncode(NSString *s)
     [content addSubview:connectButton];
     [connectButton release];
 
-    /* libsmb2は何も指定しなければ「相手が暗号化を要求すれば暗号化する、
-       要求しなければ平文のまま繋ぐ」という透過的な挙動になる。
-       このチェックボックスは、それをさらに一歩進めて「相手が暗号化に対応して
-       いなければ、そもそも接続自体を拒否する」という明示的なモードに切り替える。
-       デフォルトはオフ(今まで通りの挙動を変えないため)。 */
-    encryptCheckbox = [[NSButton alloc] initWithFrame:NSMakeRect(10, oldH - 42, 400, 18)];
-    [encryptCheckbox setButtonType:NSSwitchButton];
-    [encryptCheckbox setTitle:L("SMB3暗号化を必須にする(対応していない共有には接続できません)")];
-    [encryptCheckbox setState:NSOffState];
-    [encryptCheckbox setAutoresizingMask:(NSViewMinYMargin)];
-    [content addSubview:encryptCheckbox];
-    [encryptCheckbox release];
+    NSButton *optionsButton = [[NSButton alloc] initWithFrame:NSMakeRect(NSMinX([connectButton frame]) - 130, buttonRowY, 130, 32)];
+    [optionsButton setTitle:L("オプション...")];
+    [optionsButton setBezelStyle:NSRoundedBezelStyle];
+    [optionsButton setTarget:self];
+    [optionsButton setAction:@selector(showConnectOptions:)];
+    [optionsButton setAutoresizingMask:(NSViewMinXMargin | NSViewMinYMargin)];
+    [content addSubview:optionsButton];
+    [optionsButton release];
 
-    /* 「▲ 上へ」表記に伴いupButtonの幅を広げる分、ここを20px削って場所を空ける */
-    pathLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, oldH - 60, 460, 18)];
-    [pathLabel setEditable:NO];
-    [pathLabel setBezeled:NO];
-    [pathLabel setDrawsBackground:NO];
-    [pathLabel setStringValue:@""];
-    [pathLabel setAutoresizingMask:(NSViewWidthSizable | NSViewMinYMargin)];
-    [content addSubview:pathLabel];
-    [pathLabel release];
+    /* Tabキーの移動順も画面の並び順に合わせる */
+    [urlField setNextKeyView:shareField];
+    [shareField setNextKeyView:usernameField];
+    [usernameField setNextKeyView:passwordField];
+    [passwordField setNextKeyView:urlField];
 
-    /* 角丸ボタン(NSRoundedBezelStyle)は高さ22pxだと上辺の描画がフォントと
-       被って消える不具合が実機で確認された(connectButton等、高さ26pxの
-       ボタンでは発生しない)。他の正常なボタンに合わせて26pxにする。
-       見た目の中心がずれないよう、上下2pxずつ広げる形でy座標も調整 */
-    /* 「▲ 上へ」は「上へ」より長くなった分、幅を50→70pxに広げる。
-       mountButtonの位置(x=560)に触れないよう、左のpathLabel側を20px削って
-       場所を確保した(すぐ上のコメント参照) */
-    upButton = [[NSButton alloc] initWithFrame:NSMakeRect(470, oldH - 64, 70, 26)];
+    [self buildConnectOptionsSheet];
+
+    /* 区切り線(接続欄とファイル一覧を分ける) */
+    const float separatorY = buttonRowY - 8;
+    NSBox *separator = [[NSBox alloc] initWithFrame:NSMakeRect(margin, separatorY, w - margin * 2, 1)];
+    [separator setBoxType:NSBoxSeparator];
+    [separator setAutoresizingMask:(NSViewWidthSizable | NSViewMinYMargin)];
+    [content addSubview:separator];
+    [separator release];
+
+    /* 上へ/現在地/Finderに接続。ボタンは同じ高さ・同じ形にそろえる */
+    const float navRowY = separatorY - 8 - 32 + 2;
+    upButton = [[NSButton alloc] initWithFrame:NSMakeRect(margin - pushInset, navRowY, 90, 32)];
     [upButton setTitle:L("▲ 上へ")];
     [upButton setBezelStyle:NSRoundedBezelStyle];
     [upButton setTarget:self];
@@ -887,11 +933,11 @@ static NSString *AQURLEncode(NSString *s)
        機構をそのまま使うので、ボタンを直接クリックする操作と全く同じ経路を通る */
     [upButton setKeyEquivalent:[NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey]];
     [upButton setKeyEquivalentModifierMask:NSCommandKeyMask];
-    [upButton setAutoresizingMask:(NSViewMinXMargin | NSViewMinYMargin)];
+    [upButton setAutoresizingMask:(NSViewMinYMargin)];
     [content addSubview:upButton];
     [upButton release];
 
-    mountButton = [[NSButton alloc] initWithFrame:NSMakeRect(560, oldH - 64, 130, 26)];
+    mountButton = [[NSButton alloc] initWithFrame:NSMakeRect(w - margin + pushInset - 150, navRowY, 150, 32)];
     [mountButton setTitle:L("Finderに接続")];
     [mountButton setBezelStyle:NSRoundedBezelStyle];
     [mountButton setTarget:self];
@@ -900,16 +946,34 @@ static NSString *AQURLEncode(NSString *s)
     [content addSubview:mountButton];
     [mountButton release];
 
-    NSButton *shareSettingsButton = [[NSButton alloc] initWithFrame:NSMakeRect(10, oldH - 94, 200, 26)];
-    [shareSettingsButton setTitle:L("このMacを共有(NAS化)...")];
+    /* 現在地(「共有名 ▸ フォルダ ▸ …」)。applyEntries:で更新する */
+    float pathX = NSMaxX([upButton frame]) + 6;
+    pathLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(pathX, navRowY + 8, NSMinX([mountButton frame]) - pathX - 6, 17)];
+    [pathLabel setEditable:NO];
+    [pathLabel setSelectable:NO];
+    [pathLabel setBezeled:NO];
+    [pathLabel setDrawsBackground:NO];
+    [[pathLabel cell] setLineBreakMode:NSLineBreakByTruncatingHead];
+    [pathLabel setStringValue:@""];
+    [pathLabel setAutoresizingMask:(NSViewWidthSizable | NSViewMinYMargin)];
+    [content addSubview:pathLabel];
+    [pathLabel release];
+
+    /* 一覧の下の行(件数/このMacを共有…) */
+    const float bottomRowY = 12;
+    NSButton *shareSettingsButton = [[NSButton alloc] initWithFrame:NSMakeRect(w - margin + pushInset - 170, bottomRowY, 170, 32)];
+    [shareSettingsButton setTitle:L("このMacを共有...")];
     [shareSettingsButton setBezelStyle:NSRoundedBezelStyle];
     [shareSettingsButton setTarget:self];
     [shareSettingsButton setAction:@selector(showShareWindow:)];
-    [shareSettingsButton setAutoresizingMask:(NSViewMinYMargin)];
+    [shareSettingsButton setAutoresizingMask:(NSViewMinXMargin | NSViewMaxYMargin)];
     [content addSubview:shareSettingsButton];
     [shareSettingsButton release];
 
-    scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 30, w - 20, oldH - 130)];
+    const float listBottom = bottomRowY + 32 + 4;
+    const float listTop = navRowY - 4;
+    scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(margin, listBottom, w - margin * 2, listTop - listBottom)];
+    [scrollView setBorderType:NSBezelBorder];
     [scrollView setHasVerticalScroller:YES];
     [scrollView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
 
@@ -947,19 +1011,8 @@ static NSString *AQURLEncode(NSString *s)
     [tableView addTableColumn:nameCol];
     [nameCol release];
 
-    /* サイズ列: 数字なので右寄せ。桁が揃って読みやすくなる */
-    NSTableColumn *sizeCol = [[NSTableColumn alloc] initWithIdentifier:@"size"];
-    [[sizeCol headerCell] setStringValue:L("サイズ")];
-    [[sizeCol headerCell] setAlignment:NSRightTextAlignment];
-    [sizeCol setWidth:80];
-    [sizeCol setMinWidth:60];
-    [sizeCol setEditable:NO];
-    [sizeCol setResizingMask:NSTableColumnUserResizingMask];
-    [[sizeCol dataCell] setFont:rowFont];
-    [[sizeCol dataCell] setAlignment:NSRightTextAlignment];
-    [tableView addTableColumn:sizeCol];
-    [sizeCol release];
-
+    /* [2026-11-30] 列の並びは 名前 → 更新日時 → サイズ(依頼者が実機で並べ替えて
+       見やすかった順) */
     /* 更新日時列: ファイル自体の最終更新日時(接続日時ではない) */
     NSTableColumn *dateCol = [[NSTableColumn alloc] initWithIdentifier:@"date"];
     [[dateCol headerCell] setStringValue:L("更新日時")];
@@ -973,20 +1026,45 @@ static NSString *AQURLEncode(NSString *s)
     [tableView addTableColumn:dateCol];
     [dateCol release];
 
+    /* サイズ列: 数字なので右寄せ。桁が揃って読みやすくなる */
+    NSTableColumn *sizeCol = [[NSTableColumn alloc] initWithIdentifier:@"size"];
+    [[sizeCol headerCell] setStringValue:L("サイズ")];
+    [[sizeCol headerCell] setAlignment:NSRightTextAlignment];
+    [sizeCol setWidth:80];
+    [sizeCol setMinWidth:60];
+    [sizeCol setEditable:NO];
+    [sizeCol setResizingMask:NSTableColumnUserResizingMask];
+    [[sizeCol dataCell] setFont:rowFont];
+    [[sizeCol dataCell] setAlignment:NSRightTextAlignment];
+    [tableView addTableColumn:sizeCol];
+    [sizeCol release];
+
     /* 起動時は名前・昇順。ヘッダに▲を出しておく */
     [self updateSortIndicators];
 
     [scrollView setDocumentView:tableView];
+    /* 名前列を残りの幅いっぱいにする(右端に空の列が見えないように) */
+    {
+        float nameW = [scrollView contentSize].width - 80 - 135 - [tableView intercellSpacing].width * 3;
+        if (nameW > 120) {
+            [nameCol setWidth:nameW];
+        }
+    }
+    /* 利用者が変えた列の並び・幅を覚えておき、次回の起動でも同じにする
+       (列を全部追加し終えてから設定すること) */
+    [tableView setAutosaveName:@"AquaLinkFileList"];
+    [tableView setAutosaveTableColumns:YES];
     [tableView release];
     [content addSubview:scrollView];
     [scrollView release];
 
-    statusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 6, w - 20, 18)];
+    statusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(margin, bottomRowY + 8, NSMinX([shareSettingsButton frame]) - margin - 6, 17)];
     [statusLabel setEditable:NO];
     [statusLabel setBezeled:NO];
     [statusLabel setDrawsBackground:NO];
+    [[statusLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
     [statusLabel setStringValue:L("未接続")];
-    [statusLabel setAutoresizingMask:(NSViewWidthSizable | NSViewMinYMargin)];
+    [statusLabel setAutoresizingMask:(NSViewWidthSizable | NSViewMaxYMargin)];
     [content addSubview:statusLabel];
     [statusLabel release];
 
@@ -1250,6 +1328,73 @@ static NSString *AQURLEncode(NSString *s)
 }
 
 /* ============ 接続 ============ */
+
+/* 「オプション…」のシート。めったに変えない設定をメイン画面から外すため。
+   接続処理はencryptCheckboxの状態を読むだけなので、シートは起動時に作って持っておく */
+- (void)buildConnectOptionsSheet
+{
+    const float sw = 420, sh = 150;
+    connectOptionsSheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, sw, sh)
+                                                      styleMask:NSTitledWindowMask
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:YES];
+    [connectOptionsSheet setReleasedWhenClosed:NO];
+    NSView *c = [connectOptionsSheet contentView];
+
+    NSTextField *title = [[NSTextField alloc] initWithFrame:NSMakeRect(20, sh - 20 - 17, sw - 40, 17)];
+    [title setEditable:NO];
+    [title setSelectable:NO];
+    [title setBezeled:NO];
+    [title setDrawsBackground:NO];
+    [title setFont:[NSFont boldSystemFontOfSize:13]];
+    [title setStringValue:L("接続オプション")];
+    [c addSubview:title];
+    [title release];
+
+    encryptCheckbox = [[NSButton alloc] initWithFrame:NSMakeRect(20, sh - 20 - 17 - 12 - 18, sw - 40, 18)];
+    [encryptCheckbox setButtonType:NSSwitchButton];
+    [encryptCheckbox setTitle:L("SMB3暗号化を必須にする")];
+    [encryptCheckbox setState:NSOffState];
+    [c addSubview:encryptCheckbox];
+    [encryptCheckbox release];
+
+    /* チェックボックスの文字の左端(枠から約18px)に合わせて説明を置く */
+    NSTextField *note = [[NSTextField alloc] initWithFrame:NSMakeRect(38, sh - 20 - 17 - 12 - 18 - 4 - 28, sw - 38 - 20, 28)];
+    [note setEditable:NO];
+    [note setSelectable:NO];
+    [note setBezeled:NO];
+    [note setDrawsBackground:NO];
+    [[note cell] setWraps:YES];
+    [note setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+    [note setTextColor:[NSColor darkGrayColor]];
+    [note setStringValue:L("通信をすべて暗号化できる共有にだけ接続します。SMB3暗号化に対応していない共有には接続できなくなります。")];
+    [c addSubview:note];
+    [note release];
+
+    NSButton *ok = [[NSButton alloc] initWithFrame:NSMakeRect(sw - 20 + 6 - 90, 12, 90, 32)];
+    [ok setTitle:L("OK")];
+    [ok setBezelStyle:NSRoundedBezelStyle];
+    [ok setKeyEquivalent:@"\r"];
+    [ok setTarget:self];
+    [ok setAction:@selector(closeConnectOptions:)];
+    [c addSubview:ok];
+    [ok release];
+}
+
+- (void)showConnectOptions:(id)sender
+{
+    [NSApp beginSheet:connectOptionsSheet
+       modalForWindow:window
+        modalDelegate:nil
+       didEndSelector:NULL
+          contextInfo:NULL];
+}
+
+- (void)closeConnectOptions:(id)sender
+{
+    [NSApp endSheet:connectOptionsSheet];
+    [connectOptionsSheet orderOut:sender];
+}
 
 - (void)connectAction:(id)sender
 {
@@ -1525,8 +1670,7 @@ static NSString *AQURLEncode(NSString *s)
     [self resortEntries];
 
     [tableView reloadData];
-    [pathLabel setStringValue:[NSString stringWithFormat:@"/%@/%@",
-                                (currentShare ? currentShare : @""), path]];
+    [pathLabel setStringValue:AQBreadcrumb(currentShare, path)];
     [statusLabel setStringValue:[NSString stringWithFormat:L("%lu 件"), (unsigned long)[entries count]]];
 }
 
@@ -1582,8 +1726,11 @@ static NSString *AQURLEncode(NSString *s)
     } else {
         [sortColumnId release];
         sortColumnId = [clicked retain];
-        sortAscending = YES;
+        /* 更新日時は新しい順から、それ以外は昇順から(Finderと同じ) */
+        sortAscending = ![clicked isEqualToString:@"date"];
     }
+    [[NSUserDefaults standardUserDefaults] setObject:sortColumnId forKey:@"AquaLinkSortColumn"];
+    [[NSUserDefaults standardUserDefaults] setBool:sortAscending forKey:@"AquaLinkSortAscending"];
     [self updateSortIndicators];
     [self resortEntries];
     [tableView reloadData];
@@ -3371,36 +3518,66 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
 
 /* ============ このMacを共有する(NAS化)機能 ============ */
 
+/* 共有画面の注意書き。HTTPSのオン/オフで変える */
+static NSString *AQShareWarningText(BOOL https)
+{
+    return https
+        ? L("LAN内でのみ使ってください。ルーターのポート開放などで、インターネットに公開しないでください。")
+        : L("LAN内でのみ使ってください。HTTPSを使わない場合、パスワードは暗号化されずに送られます。インターネットに公開しないでください。");
+}
+
+/* 共有画面で使う、枠なしの文字表示。autoreleaseで返す */
+static NSTextField *AQMakeStaticText(NSRect frame, NSFont *font, BOOL wraps)
+{
+    NSTextField *t = [[NSTextField alloc] initWithFrame:frame];
+    [t setEditable:NO];
+    [t setSelectable:NO];
+    [t setBezeled:NO];
+    [t setDrawsBackground:NO];
+    if (font != nil) {
+        [t setFont:font];
+    }
+    [[t cell] setWraps:wraps];
+    return [t autorelease];
+}
+
+/* [2026-11-30 UI見直し] メイン画面と同じHIGの数値(余白20px、右揃えのラベル、
+   押しボタンの枠32px)で組み直した。上から: 共有するフォルダ → ユーザー名/
+   パスワード/HTTPS/ポート → 区切り線 → 状態と接続先アドレス(Mac向けの案内、
+   Windows用ガイド) → 区切り線 → 注意書きと「共有開始/停止」(右下) */
 - (void)showShareWindow:(id)sender
 {
     if (shareWindow == nil) {
-        NSRect frame = NSMakeRect(150, 120, 520, 460);
+        const float w = 520, h = 530, margin = 20, pushInset = 6;
+        const float labelW = 110;
+        const float fieldX = margin + labelW + 8;
+        NSRect frame = NSMakeRect(150, 120, w, h);
         shareWindow = [[NSWindow alloc] initWithContentRect:frame
                                                     styleMask:(NSTitledWindowMask | NSClosableWindowMask)
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-        [shareWindow setTitle:L("このMacを共有(NAS化)")];
+        [shareWindow setTitle:L("このMacを共有")];
         [shareWindow setReleasedWhenClosed:NO];
 
         NSView *content = [shareWindow contentView];
-        float h = frame.size.height;
-        float w = frame.size.width;
+        NSFont *smallFont = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
+        float y = h - margin;
 
-        NSTextField *folderLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, h - 24, 200, 18)];
-        [folderLabel setEditable:NO];
-        [folderLabel setBezeled:NO];
-        [folderLabel setDrawsBackground:NO];
-        [folderLabel setStringValue:L("共有フォルダ一覧:")];
-        [content addSubview:folderLabel];
-        [folderLabel release];
+        /* --- 共有するフォルダ --- */
+        y -= 17;
+        [content addSubview:AQMakeStaticText(NSMakeRect(margin, y, w - margin * 2, 17), nil, NO)];
+        [[[content subviews] lastObject] setStringValue:L("共有するフォルダ:")];
 
-        NSScrollView *tableScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, h - 160, w - 20, 130)];
+        y -= 6 + 120;
+        NSScrollView *tableScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(margin, y, w - margin * 2, 120)];
         [tableScroll setHasVerticalScroller:YES];
+        [tableScroll setAutohidesScrollers:YES];
         [tableScroll setBorderType:NSBezelBorder];
 
         shareFolderTable = [[NSTableView alloc] initWithFrame:[tableScroll bounds]];
         [shareFolderTable setDataSource:self];
         [shareFolderTable setDelegate:self];
+        [shareFolderTable setUsesAlternatingRowBackgroundColors:YES];
 
         NSTableColumn *nameCol = [[NSTableColumn alloc] initWithIdentifier:@"name"];
         [[nameCol headerCell] setStringValue:L("共有名")];
@@ -3410,7 +3587,7 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
 
         NSTableColumn *pathCol = [[NSTableColumn alloc] initWithIdentifier:@"path"];
         [[pathCol headerCell] setStringValue:L("フォルダパス")];
-        [pathCol setWidth:320];
+        [pathCol setWidth:[tableScroll contentSize].width - 140 - [shareFolderTable intercellSpacing].width * 2];
         [shareFolderTable addTableColumn:pathCol];
         [pathCol release];
 
@@ -3419,46 +3596,35 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
         [content addSubview:tableScroll];
         [tableScroll release];
 
-        addFolderButton = [[NSButton alloc] initWithFrame:NSMakeRect(10, h - 190, 24, 24)];
+        /* +/-は一覧の左下に付ける(Mac標準の並べ方) */
+        y -= 23;
+        addFolderButton = [[NSButton alloc] initWithFrame:NSMakeRect(margin, y, 24, 23)];
         [addFolderButton setTitle:@"+"];
-        [addFolderButton setFont:[NSFont boldSystemFontOfSize:14]];
         [addFolderButton setBezelStyle:NSSmallSquareBezelStyle];
         [addFolderButton setTarget:self];
         [addFolderButton setAction:@selector(addFolderAction:)];
         [content addSubview:addFolderButton];
         [addFolderButton release];
 
-        removeFolderButton = [[NSButton alloc] initWithFrame:NSMakeRect(38, h - 190, 24, 24)];
+        removeFolderButton = [[NSButton alloc] initWithFrame:NSMakeRect(margin + 23, y, 24, 23)];
         [removeFolderButton setTitle:@"-"];
-        [removeFolderButton setFont:[NSFont boldSystemFontOfSize:14]];
         [removeFolderButton setBezelStyle:NSSmallSquareBezelStyle];
         [removeFolderButton setTarget:self];
         [removeFolderButton setAction:@selector(removeFolderAction:)];
         [content addSubview:removeFolderButton];
         [removeFolderButton release];
 
-        NSTextField *userLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, h - 222, 100, 18)];
-        [userLabel setEditable:NO];
-        [userLabel setBezeled:NO];
-        [userLabel setDrawsBackground:NO];
-        [userLabel setStringValue:L("ユーザー名:")];
-        [content addSubview:userLabel];
-        [userLabel release];
-
-        shareUserField = [[NSTextField alloc] initWithFrame:NSMakeRect(115, h - 224, 200, 22)];
-        [shareUserField setStringValue:(shareUser ? shareUser : L("yamada"))];
+        /* --- ユーザー名/パスワード/HTTPS/ポート --- */
+        y -= 16 + 22;
+        [content addSubview:AQMakeFormLabel(L("ユーザー名:"), NSMakeRect(margin, y + 3, labelW, 17), 0)];
+        shareUserField = [[NSTextField alloc] initWithFrame:NSMakeRect(fieldX, y, 220, 22)];
+        [shareUserField setStringValue:(shareUser ? shareUser : NSUserName())];
         [content addSubview:shareUserField];
         [shareUserField release];
 
-        NSTextField *passLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, h - 254, 100, 18)];
-        [passLabel setEditable:NO];
-        [passLabel setBezeled:NO];
-        [passLabel setDrawsBackground:NO];
-        [passLabel setStringValue:L("パスワード:")];
-        [content addSubview:passLabel];
-        [passLabel release];
-
-        sharePasswordField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(115, h - 256, 200, 22)];
+        y -= 8 + 22;
+        [content addSubview:AQMakeFormLabel(L("パスワード:"), NSMakeRect(margin, y + 3, labelW, 17), 0)];
+        sharePasswordField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(fieldX, y, 220, 22)];
         [[sharePasswordField cell] setPlaceholderString:L("必須")];
         if (sharePassword) {
             [sharePasswordField setStringValue:sharePassword];
@@ -3466,40 +3632,57 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
         [content addSubview:sharePasswordField];
         [sharePasswordField release];
 
-        NSTextField *portLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, h - 286, 100, 18)];
-        [portLabel setEditable:NO];
-        [portLabel setBezeled:NO];
-        [portLabel setDrawsBackground:NO];
-        [portLabel setStringValue:L("ポート:")];
-        [content addSubview:portLabel];
-        [portLabel release];
-
-        sharePortField = [[NSTextField alloc] initWithFrame:NSMakeRect(115, h - 288, 80, 22)];
-        [sharePortField setStringValue:(sharePortValue > 0 ? [NSString stringWithFormat:@"%d", sharePortValue] : @"8091")];
-        [content addSubview:sharePortField];
-        [sharePortField release];
-
-        /* [2026-09-22追加] HTTPS(暗号化)。既定OFF(新機能のため段階的ロール
-           アウト)。オンにすると自己署名証明書でTLS化される。初回接続時に
-           相手側のOS標準の証明書警告が出るのが仕様(信頼すれば以後は出ない)。 */
-        shareHTTPSCheckbox = [[NSButton alloc] initWithFrame:NSMakeRect(210, h - 289, 260, 22)];
+        y -= 10 + 18;
+        shareHTTPSCheckbox = [[NSButton alloc] initWithFrame:NSMakeRect(fieldX, y, 260, 18)];
         [shareHTTPSCheckbox setButtonType:NSSwitchButton];
-        [shareHTTPSCheckbox setTitle:L("HTTPS(暗号化・実験的)")];
+        [shareHTTPSCheckbox setTitle:L("HTTPSで暗号化する")];
         [shareHTTPSCheckbox setState:(shareUseHTTPS ? NSOnState : NSOffState)];
         [shareHTTPSCheckbox setTarget:self];
         [shareHTTPSCheckbox setAction:@selector(shareHTTPSCheckboxToggled:)];
         [content addSubview:shareHTTPSCheckbox];
         [shareHTTPSCheckbox release];
 
-        shareStartButton = [[NSButton alloc] initWithFrame:NSMakeRect(10, h - 328, 140, 26)];
-        [shareStartButton setTitle:(sharing ? L("共有停止") : L("共有開始"))];
-        [shareStartButton setBezelStyle:NSRoundedBezelStyle];
-        [shareStartButton setTarget:self];
-        [shareStartButton setAction:@selector(toggleSharingAction:)];
-        [content addSubview:shareStartButton];
-        [shareStartButton release];
+        y -= 10 + 22;
+        [content addSubview:AQMakeFormLabel(L("ポート:"), NSMakeRect(margin, y + 3, labelW, 17), 0)];
+        sharePortField = [[NSTextField alloc] initWithFrame:NSMakeRect(fieldX, y, 70, 22)];
+        [sharePortField setStringValue:(sharePortValue > 0 ? [NSString stringWithFormat:@"%d", sharePortValue] : @"8091")];
+        [content addSubview:sharePortField];
+        [sharePortField release];
 
-        windowsGuideButton = [[NSButton alloc] initWithFrame:NSMakeRect(160, h - 328, 170, 26)];
+        [shareUserField setNextKeyView:sharePasswordField];
+        [sharePasswordField setNextKeyView:sharePortField];
+        [sharePortField setNextKeyView:shareUserField];
+
+        /* --- 状態と接続先 --- */
+        y -= 16;
+        NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(margin, y, w - margin * 2, 1)];
+        [sep1 setBoxType:NSBoxSeparator];
+        [content addSubview:sep1];
+        [sep1 release];
+
+        y -= 12 + 17;
+        shareStatusLabel = [AQMakeStaticText(NSMakeRect(margin, y, w - margin * 2, 17),
+                                             [NSFont boldSystemFontOfSize:[NSFont systemFontSize]], NO) retain];
+        [[shareStatusLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+        [content addSubview:shareStatusLabel];
+        [shareStatusLabel release];
+
+        /* アドレスは選択してコピーできるようにする */
+        y -= 6 + 22;
+        shareAddressField = [AQMakeStaticText(NSMakeRect(margin, y, w - margin * 2, 22),
+                                              [NSFont systemFontOfSize:15], NO) retain];
+        [shareAddressField setSelectable:YES];
+        [content addSubview:shareAddressField];
+        [shareAddressField release];
+
+        y -= 4 + 28;
+        shareHintLabel = [AQMakeStaticText(NSMakeRect(margin, y, w - margin * 2, 28), smallFont, YES) retain];
+        [shareHintLabel setTextColor:[NSColor darkGrayColor]];
+        [content addSubview:shareHintLabel];
+        [shareHintLabel release];
+
+        y -= 6 + 32;
+        windowsGuideButton = [[NSButton alloc] initWithFrame:NSMakeRect(margin - pushInset, y, 200, 32)];
         [windowsGuideButton setTitle:L("Windows用接続ガイド")];
         [windowsGuideButton setBezelStyle:NSRoundedBezelStyle];
         [windowsGuideButton setTarget:self];
@@ -3507,31 +3690,51 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
         [content addSubview:windowsGuideButton];
         [windowsGuideButton release];
 
-        shareWarningLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 88, w - 20, 34)];
-        [shareWarningLabel setEditable:NO];
-        [shareWarningLabel setBezeled:NO];
-        [shareWarningLabel setDrawsBackground:NO];
-        [[shareWarningLabel cell] setWraps:YES];
-        [shareWarningLabel setFont:[NSFont systemFontOfSize:10]];
+        /* --- 注意書きと共有開始/停止(右下) --- */
+        const float bottomY = 12;
+        NSBox *sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(margin, bottomY + 32 + 12, w - margin * 2, 1)];
+        [sep2 setBoxType:NSBoxSeparator];
+        [content addSubview:sep2];
+        [sep2 release];
+
+        shareStartButton = [[NSButton alloc] initWithFrame:NSMakeRect(w - margin + pushInset - 130, bottomY, 130, 32)];
+        [shareStartButton setTitle:(sharing ? L("共有停止") : L("共有開始"))];
+        [shareStartButton setBezelStyle:NSRoundedBezelStyle];
+        [shareStartButton setTarget:self];
+        [shareStartButton setAction:@selector(toggleSharingAction:)];
+        [content addSubview:shareStartButton];
+        [shareStartButton release];
+
+        shareWarningLabel = [AQMakeStaticText(NSMakeRect(margin, bottomY + 2, NSMinX([shareStartButton frame]) - margin - 8, 28),
+                                              smallFont, YES) retain];
         [shareWarningLabel setTextColor:[NSColor darkGrayColor]];
-        [shareWarningLabel setStringValue:(shareUseHTTPS
-            ? L("LAN内限定で使用してください。HTTPSで暗号化されますが、証明書は自己署名(接続時に警告が出ます)。ルーターのポート開放等でインターネットに直接公開しないこと。")
-            : L("LAN内限定で使用してください。パスワードは暗号化されません(平文HTTP)。ルーターのポート開放等でインターネットに直接公開しないこと。"))];
+        [shareWarningLabel setStringValue:AQShareWarningText(shareUseHTTPS)];
         [content addSubview:shareWarningLabel];
         [shareWarningLabel release];
-
-        shareStatusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 10, w - 20, 70)];
-        [shareStatusLabel setEditable:NO];
-        [shareStatusLabel setBezeled:NO];
-        [shareStatusLabel setDrawsBackground:NO];
-        [[shareStatusLabel cell] setWraps:YES];
-        [shareStatusLabel setStringValue:@""];
-        [content addSubview:shareStatusLabel];
-        [shareStatusLabel release];
     }
 
+    [self updateShareStatusArea];
     [shareFolderTable reloadData];
     [shareWindow makeKeyAndOrderFront:nil];
+}
+
+/* 状態行・アドレス・案内を、今の共有状態に合わせて表示し直す。
+   起動時に共有が自動で再開した後でこの画面を開いた場合も、ここで
+   アドレスが出る(以前は空白のままだった不具合の修正) */
+- (void)updateShareStatusArea
+{
+    if (shareWindow == nil) {
+        return;
+    }
+    BOOL active = (sharing && shareActiveURL != nil);
+    [shareStatusLabel setStringValue:(active
+        ? [NSString stringWithFormat:L("共有中(%d フォルダ)"), shareActiveFolderCount]
+        : L("停止中"))];
+    [shareAddressField setStringValue:(active ? shareActiveURL : @"")];
+    [shareHintLabel setStringValue:(active
+        ? L("Macからは、Finderの「サーバへ接続」(⌘K)にこのアドレスを入力します。上のユーザー名とパスワードを聞かれます。")
+        : @"")];
+    [shareStartButton setTitle:(sharing ? L("共有停止") : L("共有開始"))];
 }
 
 - (void)addFolderAction:(id)sender
@@ -3592,9 +3795,7 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
 - (void)shareHTTPSCheckboxToggled:(id)sender
 {
     BOOL on = ([shareHTTPSCheckbox state] == NSOnState);
-    [shareWarningLabel setStringValue:(on
-        ? L("LAN内限定で使用してください。HTTPSで暗号化されますが、証明書は自己署名(接続時に警告が出ます)。ルーターのポート開放等でインターネットに直接公開しないこと。")
-        : L("LAN内限定で使用してください。パスワードは暗号化されません(平文HTTP)。ルーターのポート開放等でインターネットに直接公開しないこと。"))];
+    [shareWarningLabel setStringValue:AQShareWarningText(on)];
 }
 
 - (void)toggleSharingAction:(id)sender
@@ -3865,27 +4066,37 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
            揃えないと、証明書の検証(Finder含む)で不一致になる。 */
         NSString *host = useTLS ? GetBonjourHostname() : GetLocalIPAddress();
         NSString *scheme = useTLS ? @"https" : @"http";
-        message = [NSString stringWithFormat:
-                   L("共有中です(%d フォルダ)。他の機器から下記へ接続してください:\n%@://%@:%d/ (ユーザー名/パスワードが必要)"),
-                   (int)[sharesDict count], scheme, host, p];
+        shareActiveFolderCount = (int)[sharesDict count];
+        message = [NSString stringWithFormat:@"%@://%@:%d/", scheme, host, p];
     } else {
         [server release];
         message = L("共有の開始に失敗しました(ポートを確保できません)");
     }
 
-    [self performSelectorOnMainThread:@selector(sharingStartedWithMessage:)
+    [self performSelectorOnMainThread:(started ? @selector(sharingStartedWithURL:)
+                                               : @selector(sharingStartedWithMessage:))
                             withObject:message
-                         waitUntilDone:NO
-     ];
+                         waitUntilDone:NO];
     [pool release];
 }
 
+/* 共有の開始に失敗した時(messageは理由) */
 - (void)sharingStartedWithMessage:(NSString *)message
 {
     sharing = (localWebDAVServer != nil);
-    [shareStatusLabel setStringValue:message];
     [shareStartButton setEnabled:YES];
-    [shareStartButton setTitle:(sharing ? L("共有停止") : L("共有開始"))];
+    [self updateShareStatusArea];
+    [shareStatusLabel setStringValue:message];
+}
+
+/* 共有を開始できた時(urlは接続先アドレス) */
+- (void)sharingStartedWithURL:(NSString *)url
+{
+    [shareActiveURL release];
+    shareActiveURL = [url copy];
+    sharing = (localWebDAVServer != nil);
+    [shareStartButton setEnabled:YES];
+    [self updateShareStatusArea];
 }
 
 - (void)doStopSharing
@@ -3905,9 +4116,11 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
 - (void)sharingStoppedWithMessage:(NSString *)message
 {
     sharing = NO;
-    [shareStatusLabel setStringValue:message];
+    [shareActiveURL release];
+    shareActiveURL = nil;
     [shareStartButton setEnabled:YES];
-    [shareStartButton setTitle:L("共有開始")];
+    [self updateShareStatusArea];
+    [shareStatusLabel setStringValue:message];
 }
 
 /* ============ 共有設定の永続化 ============ */
@@ -3953,7 +4166,8 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
 
     NSString *savedUser = [defaults stringForKey:@"AquaLinkShareUser"];
     [shareUser release];
-    shareUser = [(savedUser ? savedUser : L("yamada")) retain];
+    /* 初期値は例の名前ではなく、このMacのアカウント名にする */
+    shareUser = [(savedUser ? savedUser : NSUserName()) retain];
 
     int savedPort = [defaults integerForKey:@"AquaLinkSharePort"];
     sharePortValue = (savedPort > 0) ? savedPort : 8091;

@@ -30,7 +30,8 @@ enum smb2_sec_compat {
     NSComboBox *urlField;
     NSTextField *shareField;
     NSSecureTextField *passwordField;
-    NSButton *encryptCheckbox; /* SMB3暗号化(seal)を必須にするかどうか */
+    NSButton *encryptCheckbox; /* SMB3暗号化(seal)を必須にするかどうか(「オプション…」シート内) */
+    NSWindow *connectOptionsSheet; /* 「オプション…」で開くシート。起動時に作っておく */
     NSButton *connectButton;
     NSButton *upButton;
     NSButton *mountButton;
@@ -74,7 +75,11 @@ enum smb2_sec_compat {
     NSTextField *shareWarningLabel; /* HTTPSのオン/オフで文言が変わる */
     NSButton *shareStartButton;
     NSButton *windowsGuideButton;
-    NSTextField *shareStatusLabel;
+    NSTextField *shareStatusLabel;  /* 共有画面の状態行(「共有中」「停止中」や一時的なメッセージ) */
+    NSTextField *shareAddressField; /* 接続先アドレス(選択してコピーできる) */
+    NSTextField *shareHintLabel;    /* Macからのつなぎ方の案内 */
+    NSString *shareActiveURL;       /* 共有中の接続先アドレス。停止中はnil */
+    int shareActiveFolderCount;
     LocalWebDAVServer *localWebDAVServer;
     BOOL sharing;
 
@@ -91,6 +96,9 @@ enum smb2_sec_compat {
 
 - (void)connectAction:(id)sender;
 - (void)upAction:(id)sender;
+- (void)buildConnectOptionsSheet;
+- (void)showConnectOptions:(id)sender;
+- (void)closeConnectOptions:(id)sender;
 - (void)mountAction:(id)sender;
 - (void)loadBookmarks;
 - (void)addBookmarkWithAddress:(NSString *)address share:(NSString *)share username:(NSString *)username;
@@ -116,6 +124,8 @@ enum smb2_sec_compat {
 - (void)shareHTTPSCheckboxToggled:(id)sender;
 - (void)doStartSharing:(NSDictionary *)args;
 - (void)sharingStartedWithMessage:(NSString *)message;
+- (void)sharingStartedWithURL:(NSString *)url;
+- (void)updateShareStatusArea;
 - (void)doStopSharing;
 - (void)sharingStoppedWithMessage:(NSString *)message;
 - (void)loadShareSettings;
