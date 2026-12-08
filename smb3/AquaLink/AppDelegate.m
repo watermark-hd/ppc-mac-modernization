@@ -87,6 +87,14 @@ static NSDictionary *EnglishTranslations(void)
             @"Folder", UTF8("フォルダ"),
             @"File", UTF8("ファイル"),
             @"Failed to download %@", UTF8("%@ のダウンロードに失敗しました"),
+            @"Downloading...", UTF8("ダウンロード中..."),
+            @"Downloading %@  %d%% (%@ / %@)", UTF8("ダウンロード中: %@  %d%% (%@ / %@)"),
+            @"Downloading %@  %@", UTF8("ダウンロード中: %@  %@"),
+            @"Uploading %@  %d%% (%@ / %@)", UTF8("アップロード中: %@  %d%% (%@ / %@)"),
+            @"Downloaded %@", UTF8("%@ をダウンロードしました"),
+            @"Downloaded %lu items", UTF8("%lu 件をダウンロードしました"),
+            @"A file transfer is in progress", UTF8("ファイルの転送中です"),
+            @"Please quit again after the transfer finishes.", UTF8("転送が終わってから、もう一度終了してください。"),
             @"Uploading...", UTF8("アップロード中..."),
             @"Failed to upload %d item(s)", UTF8("%d件のアップロードに失敗しました"),
             @"Please connect first", UTF8("先に接続してください"),
@@ -1068,6 +1076,24 @@ static NSString *AQURLEncode(NSString *s)
     [content addSubview:statusLabel];
     [statusLabel release];
 
+    /* 転送の進捗バー。ステータス欄の右端(共有設定ボタンの左)に置き、転送中だけ出す。
+       出している間はステータス欄の幅をその分縮める(transferStarted/transferEnded) */
+    {
+        float barW = 140;
+        float barX = NSMinX([shareSettingsButton frame]) - 8 - barW;
+        transferProgress = [[NSProgressIndicator alloc]
+                               initWithFrame:NSMakeRect(barX, bottomRowY + 10, barW, 12)];
+        [transferProgress setStyle:NSProgressIndicatorBarStyle];
+        [transferProgress setControlSize:NSSmallControlSize];
+        [transferProgress setIndeterminate:NO];
+        [transferProgress setMinValue:0.0];
+        [transferProgress setMaxValue:100.0];
+        [transferProgress setAutoresizingMask:(NSViewMinXMargin | NSViewMaxYMargin)];
+        [transferProgress setHidden:YES];
+        [content addSubview:transferProgress];
+        [transferProgress release];
+    }
+
     [window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
@@ -1314,10 +1340,16 @@ static NSString *AQURLEncode(NSString *s)
         [localWebDAVServer release];
         localWebDAVServer = nil;
     }
-    if (smb2 != NULL) {
-        smb2_disconnect_share(smb2);
-        smb2_destroy_context(smb2);
-        smb2 = NULL;
+    /* 転送スレッドが動いていてもチャンク1つ分待てばロックは空く。
+       WebDAV側の長い書き込みなどで空かない時は、破棄せずに終了へ進む(どうせプロセスは消える) */
+    if ([smb2Lock lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:3.0]]) {
+        if (smb2 != NULL) {
+            smb2_disconnect_share(smb2);
+            smb2_destroy_context(smb2);
+            smb2 = NULL;
+        }
+        smb2Generation++;
+        [smb2Lock unlock];
     }
     if (serviceBrowser != nil) {
         [serviceBrowser stop];
@@ -1477,6 +1509,7 @@ static NSString *AQURLEncode(NSString *s)
         smb2_destroy_context(smb2);
         smb2 = NULL;
     }
+    smb2Generation++; /* 転送中のスレッドに「古いハンドルはもう使えない」と知らせる */
     [smb2Lock unlock];
 
     struct smb2_context *ctx = smb2_init_context();
@@ -1909,55 +1942,262 @@ static NSImage *IconForExtension(NSString *ext)
     return YES;
 }
 
+/* Finderにドロップされた時に呼ばれる(メインスレッド)。
+   以前はここで同期的にファイル全体をメモリに読み込んでから書き出していたため、
+   転送の間ずっとアプリが固まり(レインボーカーソル)、進み具合も分からなかった。
+   72.5MBで約1分固まることを実機で確認。今はファイル名だけ先に返し、実際の転送は
+   バックグラウンドスレッドでディスクへ逐次書き出す(ファイルプロミスはこれで正しく動く。
+   Finderには書き終えた時点でアイコンが現れる)。 */
 - (NSArray *)tableView:(NSTableView *)tv
     namesOfPromisedFilesDroppedAtDestination:(NSURL *)dropDestination
     forDraggedRowsWithIndexes:(NSIndexSet *)indexSet
 {
     NSMutableArray *writtenNames = [NSMutableArray array];
+    NSMutableArray *jobs = [NSMutableArray array];
     NSString *destPath = [dropDestination path];
 
     unsigned int idx = [indexSet firstIndex];
     while (idx != NSNotFound) {
         NSDictionary *e = [entries objectAtIndex:idx];
-        NSString *name = [e objectForKey:@"name"];
-        NSString *remotePath = ([currentPath length] > 0)
-            ? [NSString stringWithFormat:@"%@/%@", currentPath, name]
-            : name;
-        NSString *localPath = [destPath stringByAppendingPathComponent:name];
-
-        if ([self downloadRemotePath:remotePath toLocalPath:localPath]) {
+        if (![[e objectForKey:@"isDir"] boolValue]) {
+            NSString *name = [e objectForKey:@"name"];
+            NSString *remotePath = ([currentPath length] > 0)
+                ? [NSString stringWithFormat:@"%@/%@", currentPath, name]
+                : name;
+            NSString *localPath = [destPath stringByAppendingPathComponent:name];
+            NSNumber *size = [e objectForKey:@"size"];
+            [jobs addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                name, @"name",
+                                remotePath, @"remotePath",
+                                localPath, @"localPath",
+                                (size ? size : [NSNumber numberWithUnsignedLongLong:0]), @"size", nil]];
             [writtenNames addObject:name];
-        } else {
-            [statusLabel setStringValue:[NSString stringWithFormat:L("%@ のダウンロードに失敗しました"), name]];
         }
         idx = [indexSet indexGreaterThanIndex:idx];
+    }
+
+    if ([jobs count] > 0) {
+        [self transferStarted];
+        [statusLabel setStringValue:L("ダウンロード中...")];
+        [NSThread detachNewThreadSelector:@selector(downloadFiles:) toTarget:self withObject:jobs];
     }
     return writtenNames;
 }
 
-/* Finderからのドロップ完了コールバック中(メインスレッド)で同期的に実行する */
-- (BOOL)downloadRemotePath:(NSString *)remotePath toLocalPath:(NSString *)localPath
+/* バックグラウンドスレッドで実行 */
+- (void)downloadFiles:(NSArray *)jobs
 {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+
+    NSMutableArray *failedNames = [NSMutableArray array];
+    NSMutableArray *doneNames = [NSMutableArray array];
+    NSEnumerator *e = [jobs objectEnumerator];
+    NSDictionary *job;
+    while ((job = [e nextObject])) {
+        NSAutoreleasePool *inner = [[NSAutoreleasePool alloc] init];
+        NSString *name = [job objectForKey:@"name"];
+        BOOL ok = [self downloadRemotePath:[job objectForKey:@"remotePath"]
+                               toLocalPath:[job objectForKey:@"localPath"]
+                                 totalSize:[[job objectForKey:@"size"] unsignedLongLongValue]];
+        [(ok ? doneNames : failedNames) addObject:name];
+        [inner release];
+    }
+
+    NSDictionary *result = [NSDictionary dictionaryWithObjectsAndKeys:
+                             doneNames, @"done", failedNames, @"failed", nil];
+    [self performSelectorOnMainThread:@selector(downloadFinished:) withObject:result waitUntilDone:NO];
+    [pool release];
+}
+
+- (void)downloadFinished:(NSDictionary *)result
+{
+    [self transferEnded];
+    NSArray *failed = [result objectForKey:@"failed"];
+    NSArray *done = [result objectForKey:@"done"];
+    if ([failed count] > 0) {
+        [statusLabel setStringValue:[NSString stringWithFormat:L("%@ のダウンロードに失敗しました"),
+                                        [failed objectAtIndex:0]]];
+    } else if ([done count] == 1) {
+        [statusLabel setStringValue:[NSString stringWithFormat:L("%@ をダウンロードしました"),
+                                        [done objectAtIndex:0]]];
+    } else {
+        [statusLabel setStringValue:[NSString stringWithFormat:L("%lu 件をダウンロードしました"),
+                                        (unsigned long)[done count]]];
+    }
+}
+
+/* 転送の開始・終了(メインスレッド)。転送中だけ進捗バーを出し、その分ステータス欄を縮める。
+   幅はその時点のフレームから求めるので、ウィンドウの大きさを変えた後でもずれない */
+- (void)transferStarted
+{
+    transfersInProgress++;
+    if (transfersInProgress == 1) {
+        [transferProgress setIndeterminate:NO];
+        [transferProgress setDoubleValue:0.0];
+        [transferProgress setHidden:NO];
+        NSRect f = [statusLabel frame];
+        f.size.width = NSMinX([transferProgress frame]) - NSMinX(f) - 8;
+        [statusLabel setFrame:f];
+        [[statusLabel superview] setNeedsDisplay:YES];
+    }
+}
+
+- (void)transferEnded
+{
+    transfersInProgress--;
+    if (transfersInProgress <= 0) {
+        transfersInProgress = 0;
+        [transferProgress stopAnimation:nil];
+        [transferProgress setHidden:YES];
+        NSRect f = [statusLabel frame];
+        /* バーは共有設定ボタンの左8ptに置いてあり、元のステータス欄はボタンの左6ptまで。
+           ボタンはここから見えないので、バーの右端から元の幅を求める */
+        f.size.width = NSMaxX([transferProgress frame]) + 2 - NSMinX(f);
+        [statusLabel setFrame:f];
+        [[statusLabel superview] setNeedsDisplay:YES];
+    }
+}
+
+/* 転送の進み具合をステータス欄と進捗バーに出す(メインスレッド)。
+   progress は { message, percent }。percentが負なら全体の大きさが不明(バーを動かし続ける) */
+- (void)showTransferProgress:(NSDictionary *)progress
+{
+    if (transfersInProgress <= 0) {
+        return; /* 終了通知の後に遅れて届いた分は捨てる */
+    }
+    [statusLabel setStringValue:[progress objectForKey:@"message"]];
+    double percent = [[progress objectForKey:@"percent"] doubleValue];
+    if (percent < 0) {
+        if (![transferProgress isIndeterminate]) {
+            [transferProgress setIndeterminate:YES];
+            [transferProgress startAnimation:nil];
+        }
+    } else {
+        if ([transferProgress isIndeterminate]) {
+            [transferProgress stopAnimation:nil];
+            [transferProgress setIndeterminate:NO];
+        }
+        [transferProgress setDoubleValue:percent];
+    }
+}
+
+/* 進捗表示用の { message, percent } を作る(どのスレッドからでも可) */
+static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
+                                    unsigned long long done, unsigned long long total)
+{
+    NSString *message;
+    double percent;
+    if (total > 0) {
+        percent = ((double)done * 100.0) / (double)total;
+        if (percent > 100.0) {
+            percent = 100.0;
+        }
+        message = [NSString stringWithFormat:LocalizedString(formatWithTotal), name, (int)percent,
+                                             FormatSize(done, NO), FormatSize(total, NO)];
+    } else {
+        percent = -1.0;
+        message = [NSString stringWithFormat:L("ダウンロード中: %@  %@"), name, FormatSize(done, NO)];
+    }
+    return [NSDictionary dictionaryWithObjectsAndKeys:
+                            message, @"message",
+                            [NSNumber numberWithDouble:percent], @"percent", nil];
+}
+
+/* バックグラウンドスレッドから呼ばれる。
+   - メモリに溜めずに64KBずつディスクへ書き出す(大きなファイルでもメモリを使わない)
+   - smb2Lockはチャンク1つごとに取り直す(転送中もフォルダ移動やFinderのマウントが止まらない)
+   - 書き終わるまでは隠しファイル(.名前.aqualink-part)に書き、成功したら本来の名前に変える。
+     途中で失敗しても壊れた中途半端なファイルが残らない */
+- (BOOL)downloadRemotePath:(NSString *)remotePath toLocalPath:(NSString *)localPath
+                 totalSize:(unsigned long long)totalSize
+{
+    NSString *name = [localPath lastPathComponent];
+    NSString *tmpPath = [[localPath stringByDeletingLastPathComponent]
+                            stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@".%@.aqualink-part", name]];
+    FILE *fp = fopen([tmpPath fileSystemRepresentation], "wb");
+    if (fp == NULL && errno == ENAMETOOLONG) {
+        /* 元の名前が長すぎて隠しファイル名が作れない時は、直接書く */
+        tmpPath = localPath;
+        fp = fopen([tmpPath fileSystemRepresentation], "wb");
+    }
+    if (fp == NULL) {
+        return NO;
+    }
+
     [smb2Lock lock];
-    struct smb2fh *fh = smb2_open(smb2, [remotePath UTF8String], O_RDONLY);
-    if (fh == NULL) {
-        [smb2Lock unlock];
-        return NO;
-    }
-
-    NSMutableData *data = [NSMutableData data];
-    uint8_t buf[65536];
-    int n;
-    while ((n = smb2_read(smb2, fh, buf, sizeof(buf))) > 0) {
-        [data appendBytes:buf length:n];
-    }
-    smb2_close(smb2, fh);
+    struct smb2_context *ctx = smb2;
+    unsigned int gen = smb2Generation;
+    struct smb2fh *fh = (ctx != NULL) ? smb2_open(ctx, [remotePath UTF8String], O_RDONLY) : NULL;
     [smb2Lock unlock];
-
-    if (n < 0) {
+    if (fh == NULL) {
+        fclose(fp);
+        unlink([tmpPath fileSystemRepresentation]);
         return NO;
     }
-    return [data writeToFile:localPath atomically:YES];
+
+    const int bufSize = 65536;
+    uint8_t *buf = (uint8_t *)malloc(bufSize);
+    unsigned long long done = 0;
+    CFAbsoluteTime lastReport = 0;
+    BOOL ok = (buf != NULL);
+    while (ok) {
+        [smb2Lock lock];
+        if (smb2 != ctx || smb2Generation != gen) {
+            /* 転送中に接続が切り替わった。古いハンドルはもう無効 */
+            [smb2Lock unlock];
+            fh = NULL;
+            ok = NO;
+            break;
+        }
+        int n = smb2_read(ctx, fh, buf, bufSize);
+        [smb2Lock unlock];
+        if (n < 0) {
+            ok = NO;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+            ok = NO; /* ディスクがいっぱい等 */
+            break;
+        }
+        done += (unsigned long long)n;
+
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - lastReport >= 0.5) {
+            lastReport = now;
+            NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
+            [self performSelectorOnMainThread:@selector(showTransferProgress:)
+                                   withObject:AQProgressInfo("ダウンロード中: %@  %d%% (%@ / %@)",
+                                                                name, done, totalSize)
+                                waitUntilDone:NO];
+            [p release];
+        }
+    }
+    free(buf);
+
+    if (fh != NULL) {
+        [smb2Lock lock];
+        if (smb2 == ctx && smb2Generation == gen) {
+            smb2_close(ctx, fh);
+        }
+        [smb2Lock unlock];
+    }
+    if (fclose(fp) != 0) {
+        ok = NO;
+    }
+    if (ok && tmpPath != localPath) {
+        /* 同名のファイルがあれば以前と同じく上書きする */
+        if (rename([tmpPath fileSystemRepresentation], [localPath fileSystemRepresentation]) != 0) {
+            ok = NO;
+        }
+    }
+    if (!ok) {
+        unlink([tmpPath fileSystemRepresentation]);
+    }
+    return ok;
 }
 
 /* ============ ドラッグ&ドロップ(受け入れ。Finder → NAS) ============ */
@@ -2004,6 +2244,7 @@ static NSImage *IconForExtension(NSString *ext)
         return NO;
     }
 
+    [self transferStarted];
     [statusLabel setStringValue:L("アップロード中...")];
     [NSThread detachNewThreadSelector:@selector(uploadFiles:) toTarget:self withObject:filePaths];
     return YES;
@@ -2040,6 +2281,7 @@ static NSImage *IconForExtension(NSString *ext)
 
 - (void)uploadFinished:(NSDictionary *)result
 {
+    [self transferEnded];
     int fail = [[result objectForKey:@"fail"] intValue];
     if (fail > 0) {
         [statusLabel setStringValue:[NSString stringWithFormat:L("%d件のアップロードに失敗しました"), fail]];
@@ -2047,37 +2289,83 @@ static NSImage *IconForExtension(NSString *ext)
     [NSThread detachNewThreadSelector:@selector(navigateThread:) toTarget:self withObject:currentPath];
 }
 
-/* バックグラウンドスレッドから呼ばれる */
+/* バックグラウンドスレッドから呼ばれる。ダウンロードと同じく、ファイル全体を
+   メモリに読み込まずに64KBずつ送り、ロックはチャンクごとに取り直す */
 - (BOOL)uploadLocalPath:(NSString *)localPath toRemotePath:(NSString *)remotePath
 {
-    NSData *data = [NSData dataWithContentsOfFile:localPath];
-    if (data == nil) {
+    NSString *name = [localPath lastPathComponent];
+    NSDictionary *attrs = [[NSFileManager defaultManager] fileAttributesAtPath:localPath traverseLink:YES];
+    unsigned long long totalSize = attrs ? [attrs fileSize] : 0;
+
+    FILE *fp = fopen([localPath fileSystemRepresentation], "rb");
+    if (fp == NULL) {
         return NO;
     }
 
     [smb2Lock lock];
-    struct smb2fh *fh = smb2_open(smb2, [remotePath UTF8String], O_WRONLY | O_CREAT | O_TRUNC);
+    struct smb2_context *ctx = smb2;
+    unsigned int gen = smb2Generation;
+    struct smb2fh *fh = (ctx != NULL)
+        ? smb2_open(ctx, [remotePath UTF8String], O_WRONLY | O_CREAT | O_TRUNC) : NULL;
+    [smb2Lock unlock];
     if (fh == NULL) {
-        [smb2Lock unlock];
+        fclose(fp);
         return NO;
     }
 
-    const uint8_t *bytes = [data bytes];
-    unsigned long long length = [data length];
-    unsigned long long offset = 0;
-    BOOL ok = YES;
-    while (offset < length) {
-        unsigned long long remaining = length - offset;
-        uint32_t chunk = (remaining > 65536) ? 65536 : (uint32_t)remaining;
-        int n = smb2_write(smb2, fh, bytes + offset, chunk);
-        if (n <= 0) {
+    const int bufSize = 65536;
+    uint8_t *buf = (uint8_t *)malloc(bufSize);
+    unsigned long long done = 0;
+    CFAbsoluteTime lastReport = 0;
+    BOOL ok = (buf != NULL);
+    while (ok) {
+        size_t got = fread(buf, 1, (size_t)bufSize, fp);
+        if (got == 0) {
+            if (ferror(fp)) {
+                ok = NO;
+            }
+            break;
+        }
+        size_t offset = 0;
+        [smb2Lock lock];
+        if (smb2 != ctx || smb2Generation != gen) {
+            [smb2Lock unlock];
+            fh = NULL;
             ok = NO;
             break;
         }
-        offset += (unsigned long long)n;
+        while (offset < got) {
+            int n = smb2_write(ctx, fh, buf + offset, (uint32_t)(got - offset));
+            if (n <= 0) {
+                ok = NO;
+                break;
+            }
+            offset += (size_t)n;
+        }
+        [smb2Lock unlock];
+        done += (unsigned long long)offset;
+
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (ok && now - lastReport >= 0.5) {
+            lastReport = now;
+            NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
+            [self performSelectorOnMainThread:@selector(showTransferProgress:)
+                                   withObject:AQProgressInfo("アップロード中: %@  %d%% (%@ / %@)",
+                                                                name, done, totalSize)
+                                waitUntilDone:NO];
+            [p release];
+        }
     }
-    smb2_close(smb2, fh);
-    [smb2Lock unlock];
+    free(buf);
+    fclose(fp);
+
+    if (fh != NULL) {
+        [smb2Lock lock];
+        if (smb2 == ctx && smb2Generation == gen) {
+            smb2_close(ctx, fh);
+        }
+        [smb2Lock unlock];
+    }
     return ok;
 }
 
@@ -2854,7 +3142,10 @@ static BOOL AQIsSystemQuitEvent(void)
         return NSTerminateNow;
     }
 
-    if (mountOperationInProgress) {
+    if (transfersInProgress > 0) {
+        title = L("ファイルの転送中です");
+        detail = L("転送が終わってから、もう一度終了してください。");
+    } else if (mountOperationInProgress) {
         title = L("マウント処理の途中です");
         detail = L("処理が終わってから、もう一度終了してください。");
     } else {

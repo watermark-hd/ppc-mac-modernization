@@ -37,11 +37,15 @@ enum smb2_sec_compat {
     NSButton *mountButton;
     NSTextField *pathLabel;
     NSTextField *statusLabel;
+    NSProgressIndicator *transferProgress; /* ステータス欄の右の進捗バー。転送中だけ表示 */
     NSScrollView *scrollView;
     NSTableView *tableView;
 
     struct smb2_context *smb2;
     NSLock *smb2Lock;         /* smb2への全アクセスはこのロックを取ってから行う */
+    unsigned int smb2Generation; /* 接続を作り直すたびに増やす(smb2Lock内で読み書き)。
+                                    転送中に再接続されたら古いファイルハンドルを使わないための目印 */
+    int transfersInProgress;  /* 実行中のダウンロード/アップロードの数(メインスレッドでのみ増減) */
     NSString *currentServer;
     NSString *currentShare;
     NSString *currentPath;    /* "" がルート。区切りは "/" */
@@ -143,7 +147,13 @@ enum smb2_sec_compat {
 - (void)resortEntries;
 - (void)updateSortIndicators;
 - (void)rowDoubleClicked:(id)sender;
-- (BOOL)downloadRemotePath:(NSString *)remotePath toLocalPath:(NSString *)localPath;
+- (BOOL)downloadRemotePath:(NSString *)remotePath toLocalPath:(NSString *)localPath
+                 totalSize:(unsigned long long)totalSize;
+- (void)downloadFiles:(NSArray *)jobs;
+- (void)downloadFinished:(NSDictionary *)result;
+- (void)showTransferProgress:(NSDictionary *)progress;
+- (void)transferStarted;
+- (void)transferEnded;
 - (BOOL)uploadLocalPath:(NSString *)localPath toRemotePath:(NSString *)remotePath;
 - (void)uploadFiles:(NSArray *)localPaths;
 - (void)uploadFinished:(NSDictionary *)result;
