@@ -1,6 +1,7 @@
 #import "LocalWebDAVServer.h"
 
 #include <fcntl.h>
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,6 +23,9 @@
 #include <SystemConfiguration/SystemConfiguration.h>
 
 #define UTF8(cstr) [NSString stringWithUTF8String:(cstr)]
+
+/* PUT以外の本文(PROPFIND/PROPPATCH/LOCKのXML)をメモリに読む時の上限 */
+#define AQ_SMALL_BODY_LIMIT (1024 * 1024)
 
 static NSString *MD5Hex(NSString *input)
 {
@@ -623,12 +627,39 @@ static BOOL AQGenerateAndSaveCertificate(void)
     NSString *method = nil;
     NSString *path = nil;
     NSDictionary *headers = nil;
-    NSData *body = nil;
+    NSMutableData *pending = nil; /* ヘッダと一緒に読んでしまった本文の先頭部分 */
 
-    if ([self readRequestFromSocket:fd method:&method path:&path headers:&headers body:&body]) {
+    if ([self readRequestHeadFromSocket:fd method:&method path:&path headers:&headers pending:&pending]) {
         /* OPTIONSはクライアントが機能確認のため認証前に送ってくることが多いので許可する */
-        if (![method isEqualToString:@"OPTIONS"] && ![self checkAuth:headers method:method path:path]) {
+        BOOL authorized = [method isEqualToString:@"OPTIONS"] ||
+                          [self checkAuth:headers method:method path:path];
+        NSMutableData *body = nil;
+        if (authorized) {
+            NSString *expect = [[headers objectForKey:@"expect"] lowercaseString];
+            if (expect != nil && [expect rangeOfString:@"100-continue"].location != NSNotFound) {
+                [self sendBytes:[@"HTTP/1.1 100 Continue\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding]
+                       toSocket:fd];
+            }
+            /* PUTの本文はhandlePUT:がファイルへ直接流し込む。それ以外(PROPFIND/PROPPATCH/
+               LOCKのXML)は小さいので、上限付きでメモリに読む */
+            if (![method isEqualToString:@"PUT"]) {
+                body = [NSMutableData data];
+                if (![self readBodyFromSocket:fd pending:pending headers:headers
+                                       toFile:-1 data:body limit:AQ_SMALL_BODY_LIMIT]) {
+                    [self sendSimpleStatus:@"400 Bad Request" toSocket:fd];
+                    authorized = NO;
+                    method = nil;
+                }
+            }
+        }
+        if (method == nil) {
+            /* 本文が読めなかった(400を返し済み) */
+        } else if (!authorized) {
             [self recordAuthFailureForIP:clientIP];
+            /* 小さな本文なら読み捨ててから401を返す(読まずに切ると相手には401が届かず
+               接続エラーに見えることがある)。大きなPUTは読まずに切る */
+            [self readBodyFromSocket:fd pending:pending headers:headers
+                              toFile:-1 data:nil limit:AQ_SMALL_BODY_LIMIT];
             [self sendUnauthorized:fd];
         } else {
             NSString *depth = [headers objectForKey:@"depth"];
@@ -644,7 +675,7 @@ static BOOL AQGenerateAndSaveCertificate(void)
             } else if ([method isEqualToString:@"HEAD"]) {
                 [self handleGET:path toSocket:fd includeBody:NO];
             } else if ([method isEqualToString:@"PUT"]) {
-                [self handlePUT:path body:(body ? body : [NSData data]) toSocket:fd];
+                [self handlePUT:path headers:headers pending:pending toSocket:fd];
             } else if ([method isEqualToString:@"DELETE"]) {
                 [self handleDELETE:path toSocket:fd];
             } else if ([method isEqualToString:@"MKCOL"]) {
@@ -676,11 +707,13 @@ static BOOL AQGenerateAndSaveCertificate(void)
     [pool release];
 }
 
-- (BOOL)readRequestFromSocket:(int)fd
-                        method:(NSString **)methodOut
-                          path:(NSString **)pathOut
-                       headers:(NSDictionary **)headersOut
-                          body:(NSData **)bodyOut
+/* リクエストの行とヘッダだけを読む。ヘッダと一緒に読んでしまった本文の先頭は
+   pendingOutに返し、本文そのものはreadBodyFromSocket:...で読む */
+- (BOOL)readRequestHeadFromSocket:(int)fd
+                           method:(NSString **)methodOut
+                             path:(NSString **)pathOut
+                          headers:(NSDictionary **)headersOut
+                          pending:(NSMutableData **)pendingOut
 {
     NSMutableData *buf = [NSMutableData data];
     uint8_t chunk[4096];
@@ -743,35 +776,184 @@ static BOOL AQGenerateAndSaveCertificate(void)
 
     long bodyStart = headerEnd + 4;
     long alreadyRead = (long)[buf length] - bodyStart;
-    int contentLength = 0;
-    NSString *clStr = [headers objectForKey:@"content-length"];
-    if (clStr != nil) {
-        contentLength = [clStr intValue];
-    }
-
-    NSMutableData *bodyData = [NSMutableData data];
+    NSMutableData *pending = [NSMutableData data];
     if (alreadyRead > 0) {
-        [bodyData appendBytes:(((const uint8_t *)[buf bytes]) + bodyStart) length:alreadyRead];
-    }
-    while ((long)[bodyData length] < contentLength) {
-        int n = [self aq_readSocket:fd buffer:chunk length:sizeof(chunk)];
-        if (n <= 0) {
-            break;
-        }
-        [bodyData appendBytes:chunk length:n];
+        [pending appendBytes:(((const uint8_t *)[buf bytes]) + bodyStart) length:alreadyRead];
     }
 
     if (methodOut) *methodOut = method;
     if (pathOut) *pathOut = path;
     if (headersOut) *headersOut = headers;
-    if (bodyOut) *bodyOut = bodyData;
+    if (pendingOut) *pendingOut = pending;
     return YES;
+}
+
+/* ============ 本文の読み込み ============ */
+
+/* [2026-12-15] 現代のmacOSのFinder(WebDAVFS)は、PUTの本文を大きさに関係なく
+   "Transfer-Encoding: Chunked"(Content-Length無し、小分けで送る方式)で送ってくる。
+   以前はContent-Lengthしか見ておらず、本文を0バイトとして201を返して接続を切って
+   いたため、大きなファイルは-36エラー、小さなファイルは「成功したのに中身が0バイト」
+   になっていた(母艦の macOS 27 で再現・確認)。ここでChunkedとContent-Lengthの
+   両方を扱い、本文はメモリに溜めずにファイルへ直接流す。 */
+
+/* ヘッダと一緒に読んだ余り(pending)を先に使い、空ならソケットから読む */
+- (int)aq_readBuffered:(int)fd pending:(NSMutableData *)pending buffer:(uint8_t *)buf length:(int)len
+{
+    unsigned int have = (unsigned int)[pending length];
+    if (have > 0) {
+        int n = (have < (unsigned int)len) ? (int)have : len;
+        memcpy(buf, [pending bytes], (size_t)n);
+        [pending replaceBytesInRange:NSMakeRange(0, (unsigned int)n) withBytes:NULL length:0];
+        return n;
+    }
+    return [self aq_readSocket:fd buffer:buf length:len];
+}
+
+/* CRLF(またはLF)までの1行を読む。行末は含めない。切断・長すぎる行はnil */
+- (NSString *)aq_readLine:(int)fd pending:(NSMutableData *)pending
+{
+    NSMutableData *line = [NSMutableData data];
+    while ([line length] < 4096) {
+        if ([pending length] == 0) {
+            /* 1バイトずつ読むとシステムコールが増えるので、まとめて読んでおく */
+            uint8_t tmp[4096];
+            int n = [self aq_readSocket:fd buffer:tmp length:sizeof(tmp)];
+            if (n <= 0) {
+                return nil;
+            }
+            [pending appendBytes:tmp length:(unsigned int)n];
+        }
+        const uint8_t *p = (const uint8_t *)[pending bytes];
+        unsigned int avail = (unsigned int)[pending length];
+        const uint8_t *nl = memchr(p, '\n', avail);
+        unsigned int take = nl ? (unsigned int)(nl - p) + 1 : avail;
+        [line appendBytes:p length:take];
+        [pending replaceBytesInRange:NSMakeRange(0, take) withBytes:NULL length:0];
+        if (nl) {
+            unsigned int L = (unsigned int)[line length] - 1; /* LFを除く */
+            if (L > 0 && ((const uint8_t *)[line bytes])[L - 1] == '\r') {
+                L--;
+            }
+            [line setLength:L];
+            return [[[NSString alloc] initWithData:line encoding:NSASCIIStringEncoding] autorelease];
+        }
+    }
+    return nil;
+}
+
+static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
+{
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n <= 0) {
+            return NO;
+        }
+        buf += n;
+        len -= (size_t)n;
+    }
+    return YES;
+}
+
+/* ちょうどcountバイトを読み、ファイル(outFd>=0の時)かメモリ(outDataがある時)へ渡す。
+   どちらも無ければ読み捨てる。limit(0なら無制限)を超えたら失敗 */
+- (BOOL)aq_copyBytes:(unsigned long long)count fromSocket:(int)fd pending:(NSMutableData *)pending
+              toFile:(int)outFd data:(NSMutableData *)outData
+               limit:(unsigned long long)limit total:(unsigned long long *)total
+{
+    uint8_t buf[65536];
+    while (count > 0) {
+        int want = (count > sizeof(buf)) ? (int)sizeof(buf) : (int)count;
+        int n = [self aq_readBuffered:fd pending:pending buffer:buf length:want];
+        if (n <= 0) {
+            return NO; /* 相手が途中で切った */
+        }
+        *total += (unsigned long long)n;
+        if (limit > 0 && *total > limit) {
+            return NO;
+        }
+        if (outFd >= 0 && !AQWriteAll(outFd, buf, (size_t)n)) {
+            return NO; /* ディスクがいっぱい等 */
+        }
+        if (outData != nil) {
+            [outData appendBytes:buf length:(unsigned int)n];
+        }
+        count -= (unsigned long long)n;
+    }
+    return YES;
+}
+
+- (BOOL)readBodyFromSocket:(int)fd pending:(NSMutableData *)pending headers:(NSDictionary *)headers
+                    toFile:(int)outFd data:(NSMutableData *)outData limit:(unsigned long long)limit
+{
+    unsigned long long total = 0;
+    NSString *te = [[headers objectForKey:@"transfer-encoding"] lowercaseString];
+    if (te != nil && [te rangeOfString:@"chunked"].location != NSNotFound) {
+        /* 「16進の大きさ行 → 本文 → 空行」の繰り返し。大きさ0で終わり、その後に
+           任意のトレーラー行と空行が続く */
+        BOOL ok = YES;
+        BOOL finished = NO;
+        while (ok && !finished) {
+            NSAutoreleasePool *inner = [[NSAutoreleasePool alloc] init];
+            NSString *sizeLine = [self aq_readLine:fd pending:pending];
+            if (sizeLine == nil) {
+                ok = NO;
+            } else {
+                NSRange semi = [sizeLine rangeOfString:@";"]; /* 拡張(;name=value)は無視 */
+                if (semi.location != NSNotFound) {
+                    sizeLine = [sizeLine substringToIndex:semi.location];
+                }
+                sizeLine = [sizeLine stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceCharacterSet]];
+                char *endp = NULL;
+                const char *cs = [sizeLine UTF8String];
+                unsigned long long size = strtoull(cs, &endp, 16);
+                if ([sizeLine length] == 0 || endp == NULL || *endp != '\0') {
+                    ok = NO;
+                } else if (size == 0) {
+                    while (1) {
+                        NSString *trailer = [self aq_readLine:fd pending:pending];
+                        if (trailer == nil) {
+                            ok = NO;
+                            break;
+                        }
+                        if ([trailer length] == 0) {
+                            break;
+                        }
+                    }
+                    finished = YES;
+                } else if (![self aq_copyBytes:size fromSocket:fd pending:pending
+                                         toFile:outFd data:outData limit:limit total:&total]) {
+                    ok = NO;
+                } else {
+                    NSString *crlf = [self aq_readLine:fd pending:pending];
+                    if (crlf == nil || [crlf length] != 0) {
+                        ok = NO;
+                    }
+                }
+            }
+            [inner release];
+        }
+        return ok;
+    }
+
+    NSString *cl = [headers objectForKey:@"content-length"];
+    if (cl == nil) {
+        return YES; /* 本文なし */
+    }
+    /* 以前はintで受けていたため2GBを超えると壊れた */
+    unsigned long long length = strtoull([cl UTF8String], NULL, 10);
+    if (limit > 0 && length > limit) {
+        return NO;
+    }
+    return [self aq_copyBytes:length fromSocket:fd pending:pending
+                       toFile:outFd data:outData limit:limit total:&total];
 }
 
 /* [2026-09-22追加] 低レベル送受信の共通口。fdがTLS接続として登録されて
    いればSSL_read/SSL_write、そうでなければ従来通りのrecv/sendにフォール
    バックする。この2つのメソッドだけがソケットの生I/Oを直接触るように
-   なっているので、呼び出し側(readRequestFromSocket:/sendBytes:toSocket:
+   なっているので、呼び出し側(readRequestHeadFromSocket:/sendBytes:toSocket:
    /handleGET:等)は"toSocket:fd"という既存のシグネチャのまま一切変更せずに
    済んでいる。 */
 - (int)aq_readSocket:(int)fd buffer:(void *)buf length:(int)len
@@ -1143,29 +1325,45 @@ static BOOL AQGenerateAndSaveCertificate(void)
         return;
     }
 
-    NSMutableData *data = [NSMutableData data];
-    uint8_t buf[65536];
-    ssize_t n;
-    while ((n = read(f, buf, sizeof(buf))) > 0) {
-        [data appendBytes:buf length:n];
+    /* ファイル全体をメモリに読まず、大きさだけ先に伝えて64KBずつ送る */
+    struct stat st;
+    unsigned long long size = 0;
+    if (fstat(f, &st) == 0 && S_ISREG(st.st_mode)) {
+        size = (unsigned long long)st.st_size;
     }
-    close(f);
 
     NSMutableString *head = [NSMutableString string];
     [head appendString:@"HTTP/1.1 200 OK\r\n"];
-    [head appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[data length]];
+    [head appendFormat:@"Content-Length: %llu\r\n", size];
     [head appendString:@"Content-Type: application/octet-stream\r\n"];
     [head appendString:@"Connection: close\r\n\r\n"];
 
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
     if (includeBody) {
-        [self sendBytes:data toSocket:fd];
+        uint8_t buf[65536];
+        unsigned long long remaining = size;
+        while (remaining > 0) {
+            size_t want = (remaining > sizeof(buf)) ? sizeof(buf) : (size_t)remaining;
+            ssize_t n = read(f, buf, want);
+            if (n <= 0) {
+                break; /* 途中で読めなくなった。相手には長さ不足として伝わる */
+            }
+            NSData *piece = [[NSData alloc] initWithBytesNoCopy:buf length:(unsigned int)n freeWhenDone:NO];
+            [self sendBytes:piece toSocket:fd];
+            [piece release];
+            remaining -= (unsigned long long)n;
+        }
     }
+    close(f);
 }
 
 /* ============ PUT ============ */
 
-- (void)handlePUT:(NSString *)path body:(NSData *)body toSocket:(int)fd
+/* 本文はメモリに溜めず、ソケットから直接ファイルへ書く。書き終わるまでは隠しファイル
+   (.名前.aqualink-part)に書き、成功したら本来の名前に変える(途中で切れても、壊れた
+   ファイルや、上書き前の元ファイルが中途半端に消えた状態を残さない) */
+- (void)handlePUT:(NSString *)path headers:(NSDictionary *)headers
+          pending:(NSMutableData *)pending toSocket:(int)fd
 {
     NSString *localPath = [self localPathForWebDAVPath:path];
     if (localPath == nil) {
@@ -1173,25 +1371,32 @@ static BOOL AQGenerateAndSaveCertificate(void)
         return;
     }
 
-    int f = open([localPath UTF8String], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    NSString *tmpPath = [[localPath stringByDeletingLastPathComponent]
+                            stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@".%@.aqualink-part", [localPath lastPathComponent]]];
+    int f = open([tmpPath UTF8String], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0 && errno == ENAMETOOLONG) {
+        /* 元の名前が長すぎて隠しファイル名が作れない時は、直接書く */
+        tmpPath = localPath;
+        f = open([tmpPath UTF8String], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    }
     if (f < 0) {
         [self sendSimpleStatus:@"500 Internal Server Error" toSocket:fd];
         return;
     }
 
-    const uint8_t *bytes = [body bytes];
-    unsigned long long length = [body length];
-    unsigned long long offset = 0;
-    BOOL ok = YES;
-    while (offset < length) {
-        ssize_t n = write(f, bytes + offset, (size_t)(length - offset));
-        if (n <= 0) {
-            ok = NO;
-            break;
-        }
-        offset += (unsigned long long)n;
+    BOOL ok = [self readBodyFromSocket:fd pending:pending headers:headers toFile:f data:nil limit:0];
+    if (close(f) != 0) {
+        ok = NO;
     }
-    close(f);
+    if (ok && tmpPath != localPath) {
+        if (rename([tmpPath UTF8String], [localPath UTF8String]) != 0) {
+            ok = NO;
+        }
+    }
+    if (!ok) {
+        unlink([tmpPath UTF8String]);
+    }
 
     [self sendSimpleStatus:(ok ? @"201 Created" : @"500 Internal Server Error") toSocket:fd];
 }

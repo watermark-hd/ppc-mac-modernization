@@ -38,11 +38,18 @@
 - (void)recordAuthFailureForIP:(NSString *)ip;
 - (BOOL)checkAuth:(NSDictionary *)headers method:(NSString *)method path:(NSString *)path;
 - (void)sendUnauthorized:(int)fd;
-- (BOOL)readRequestFromSocket:(int)fd
-                        method:(NSString **)methodOut
-                          path:(NSString **)pathOut
-                       headers:(NSDictionary **)headersOut
-                          body:(NSData **)bodyOut;
+- (BOOL)readRequestHeadFromSocket:(int)fd
+                           method:(NSString **)methodOut
+                             path:(NSString **)pathOut
+                          headers:(NSDictionary **)headersOut
+                          pending:(NSMutableData **)pendingOut;
+- (BOOL)readBodyFromSocket:(int)fd pending:(NSMutableData *)pending headers:(NSDictionary *)headers
+                    toFile:(int)outFd data:(NSMutableData *)outData limit:(unsigned long long)limit;
+- (int)aq_readBuffered:(int)fd pending:(NSMutableData *)pending buffer:(uint8_t *)buf length:(int)len;
+- (NSString *)aq_readLine:(int)fd pending:(NSMutableData *)pending;
+- (BOOL)aq_copyBytes:(unsigned long long)count fromSocket:(int)fd pending:(NSMutableData *)pending
+              toFile:(int)outFd data:(NSMutableData *)outData
+               limit:(unsigned long long)limit total:(unsigned long long *)total;
 - (void)sendBytes:(NSData *)data toSocket:(int)fd;
 - (void)sendSimpleStatus:(NSString *)status toSocket:(int)fd;
 - (NSString *)localPathForWebDAVPath:(NSString *)path;
@@ -54,7 +61,8 @@
 - (void)handlePROPFIND:(NSString *)path depth:(NSString *)depth host:(NSString *)host toSocket:(int)fd;
 - (void)handlePROPPATCH:(NSString *)path body:(NSData *)body host:(NSString *)host toSocket:(int)fd;
 - (void)handleGET:(NSString *)path toSocket:(int)fd includeBody:(BOOL)includeBody;
-- (void)handlePUT:(NSString *)path body:(NSData *)body toSocket:(int)fd;
+- (void)handlePUT:(NSString *)path headers:(NSDictionary *)headers
+          pending:(NSMutableData *)pending toSocket:(int)fd;
 - (void)handleDELETE:(NSString *)path toSocket:(int)fd;
 - (void)handleMKCOL:(NSString *)path toSocket:(int)fd;
 - (void)handleLOCK:(NSString *)path toSocket:(int)fd;
