@@ -325,6 +325,7 @@ static BOOL AQGenerateAndSaveCertificate(void)
         authUser = [user retain];
         authPassword = [password retain];
         listenFd = -1;
+        listenFd6 = -1;
         shouldRun = NO;
         port = 0;
         authFailureCounts = [[NSMutableDictionary alloc] init];
@@ -406,9 +407,38 @@ static BOOL AQGenerateAndSaveCertificate(void)
         return NO;
     }
 
+    /* [2026-12-15追加] IPv6でも待ち受ける。現代のMacは"iBook-G4.local"を引くとIPv6の
+       アドレスを先に受け取り、IPv4でしか待ち受けていないと、毎回IPv6で失敗してから
+       IPv4へつなぎ直す(1接続あたり約0.2秒。Finderは1ファイルのコピーで数十回接続
+       するので、転送開始まで30秒近く待たされる原因になっていた)。
+       IPv6のアドレスはNATに守られず外から直接届き得るので、接続ごとにAQIsLANIPv6Peer()
+       で同じLAN内の相手かを確かめる。IPv6が使えない環境では黙ってIPv4だけで動く。 */
+    listenFd6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (listenFd6 >= 0) {
+        int on = 1;
+        setsockopt(listenFd6, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        /* IPv4はlistenFdが受け持つので、こちらはIPv6専用にする */
+        setsockopt(listenFd6, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_addr = in6addr_any;
+        addr6.sin6_port = htons((unsigned short)p);
+        if (bind(listenFd6, (struct sockaddr *)&addr6, sizeof(addr6)) != 0 ||
+            listen(listenFd6, 16) != 0) {
+            close(listenFd6);
+            listenFd6 = -1;
+        }
+    }
+
     port = p;
     shouldRun = YES;
-    [NSThread detachNewThreadSelector:@selector(acceptLoop) toTarget:self withObject:nil];
+    [NSThread detachNewThreadSelector:@selector(acceptLoop:) toTarget:self
+                           withObject:[NSNumber numberWithInt:listenFd]];
+    if (listenFd6 >= 0) {
+        [NSThread detachNewThreadSelector:@selector(acceptLoop:) toTarget:self
+                               withObject:[NSNumber numberWithInt:listenFd6]];
+    }
     return YES;
 }
 
@@ -419,32 +449,88 @@ static BOOL AQGenerateAndSaveCertificate(void)
         close(listenFd);
         listenFd = -1;
     }
+    if (listenFd6 >= 0) {
+        close(listenFd6);
+        listenFd6 = -1;
+    }
     if (sslCtx != NULL) {
         SSL_CTX_free((SSL_CTX *)sslCtx);
         sslCtx = NULL;
     }
 }
 
-- (void)acceptLoop
+/* IPv6の相手が同じLAN内かどうか。リンクローカル(fe80::/10)、ULA(fc00::/7)、
+   ループバック、またはこのMacのいずれかのIPv6アドレスと同じ/64に属していれば可。
+   それ以外(インターネット上の相手)は受け付けない */
+static BOOL AQIsLANIPv6Peer(const struct in6_addr *a)
+{
+    if (IN6_IS_ADDR_LOOPBACK(a) || IN6_IS_ADDR_LINKLOCAL(a)) {
+        return YES;
+    }
+    if ((a->s6_addr[0] & 0xfe) == 0xfc) {
+        return YES;
+    }
+    BOOL same = NO;
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) == 0) {
+        struct ifaddrs *i;
+        for (i = ifs; i != NULL && !same; i = i->ifa_next) {
+            if (i->ifa_addr == NULL || i->ifa_addr->sa_family != AF_INET6) {
+                continue;
+            }
+            const struct in6_addr *mine = &((struct sockaddr_in6 *)i->ifa_addr)->sin6_addr;
+            if (IN6_IS_ADDR_LINKLOCAL(mine) || IN6_IS_ADDR_LOOPBACK(mine)) {
+                continue;
+            }
+            if (memcmp(mine->s6_addr, a->s6_addr, 8) == 0) {
+                same = YES;
+            }
+        }
+        freeifaddrs(ifs);
+    }
+    return same;
+}
+
+/* listenFdNumberで受けたIPv4またはIPv6の接続を、1接続1スレッドで処理する */
+- (void)acceptLoop:(NSNumber *)listenFdNumber
 {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    int lfd = [listenFdNumber intValue];
     while (shouldRun) {
-        struct sockaddr_in clientAddr;
+        NSAutoreleasePool *inner = [[NSAutoreleasePool alloc] init];
+        struct sockaddr_storage clientAddr;
         socklen_t clientLen = sizeof(clientAddr);
-        int clientFd = accept(listenFd, (struct sockaddr *)&clientAddr, &clientLen);
+        int clientFd = accept(lfd, (struct sockaddr *)&clientAddr, &clientLen);
         if (clientFd < 0) {
+            [inner release];
             if (!shouldRun) {
                 break;
             }
             continue;
         }
-        NSString *clientIP = [NSString stringWithUTF8String:inet_ntoa(clientAddr.sin_addr)];
+        char ipbuf[INET6_ADDRSTRLEN];
+        ipbuf[0] = '\0';
+        BOOL allowed = YES;
+        if (clientAddr.ss_family == AF_INET6) {
+            const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)&clientAddr;
+            allowed = AQIsLANIPv6Peer(&a6->sin6_addr);
+            inet_ntop(AF_INET6, &a6->sin6_addr, ipbuf, sizeof(ipbuf));
+        } else {
+            const struct sockaddr_in *a4 = (const struct sockaddr_in *)&clientAddr;
+            inet_ntop(AF_INET, &a4->sin_addr, ipbuf, sizeof(ipbuf));
+        }
+        if (!allowed) {
+            close(clientFd);
+            [inner release];
+            continue;
+        }
         NSDictionary *connInfo = [NSDictionary dictionaryWithObjectsAndKeys:
                                    [NSNumber numberWithInt:clientFd], @"fd",
-                                   clientIP, @"ip", nil];
+                                   [NSString stringWithUTF8String:ipbuf], @"ip", nil];
         [NSThread detachNewThreadSelector:@selector(handleConnection:)
                                   toTarget:self
                                 withObject:connInfo];
+        [inner release];
     }
     [pool release];
 }
@@ -589,6 +675,43 @@ static BOOL AQGenerateAndSaveCertificate(void)
 
 /* ============ 1接続分の処理 ============ */
 
+/* [2026-12-15追加] Keep-Alive。以前は応答ごとに接続を切っていたため、Finderが1ファイルの
+   コピーで送る数十回のリクエストのたびに、接続とHTTPSの鍵交換(G4で約0.14秒)をやり直して
+   いた。今は1本の接続で続けてリクエストを処理する。
+   「この応答の後も接続を続けるか」は接続ごと(=スレッドごと)の状態なので、スレッドの
+   辞書に持たせ、各応答のConnectionヘッダはaq_connectionHeaderから作る。本文を読み切れ
+   なかった時など、続けると次のリクエストの境目が分からなくなる場合はNOにして切る。 */
+#define AQ_KEEPALIVE_KEY @"AQKeepAlive"
+#define AQ_MAX_REQUESTS_PER_CONNECTION 1000
+#define AQ_IDLE_TIMEOUT_SECONDS 15     /* 次のリクエストを待つ上限 */
+#define AQ_IO_TIMEOUT_SECONDS 60       /* リクエスト途中・送信中に相手が黙った時の上限 */
+
+- (void)aq_setKeepAlive:(BOOL)keep
+{
+    [[[NSThread currentThread] threadDictionary] setObject:[NSNumber numberWithBool:keep]
+                                                    forKey:AQ_KEEPALIVE_KEY];
+}
+
+- (BOOL)aq_keepAlive
+{
+    return [[[[NSThread currentThread] threadDictionary] objectForKey:AQ_KEEPALIVE_KEY] boolValue];
+}
+
+- (NSString *)aq_connectionHeader
+{
+    return [self aq_keepAlive] ? @"Connection: keep-alive\r\n" : @"Connection: close\r\n";
+}
+
+static void AQSetSocketTimeouts(int fd, int recvSeconds, int sendSeconds)
+{
+    struct timeval tv;
+    tv.tv_usec = 0;
+    tv.tv_sec = recvSeconds;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = sendSeconds;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 - (void)handleConnection:(NSDictionary *)connInfo
 {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
@@ -624,71 +747,99 @@ static BOOL AQGenerateAndSaveCertificate(void)
         [tlsConnectionsLock unlock];
     }
 
-    NSString *method = nil;
-    NSString *path = nil;
-    NSDictionary *headers = nil;
-    NSMutableData *pending = nil; /* ヘッダと一緒に読んでしまった本文の先頭部分 */
+    /* 接続全体で共有する受信バッファ。ヘッダの後ろに続けて届いた本文や次のリクエストの
+       先頭はここに残り、次の読み込みで先に使われる */
+    NSMutableData *pending = [[NSMutableData alloc] init];
+    int served = 0;
 
-    if ([self readRequestHeadFromSocket:fd method:&method path:&path headers:&headers pending:&pending]) {
-        /* OPTIONSはクライアントが機能確認のため認証前に送ってくることが多いので許可する */
-        BOOL authorized = [method isEqualToString:@"OPTIONS"] ||
-                          [self checkAuth:headers method:method path:path];
-        NSMutableData *body = nil;
-        if (authorized) {
-            NSString *expect = [[headers objectForKey:@"expect"] lowercaseString];
-            if (expect != nil && [expect rangeOfString:@"100-continue"].location != NSNotFound) {
-                [self sendBytes:[@"HTTP/1.1 100 Continue\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding]
-                       toSocket:fd];
+    while (1) {
+        NSAutoreleasePool *reqPool = [[NSAutoreleasePool alloc] init];
+        NSString *method = nil;
+        NSString *path = nil;
+        NSDictionary *headers = nil;
+
+        /* 最初のリクエストは接続直後なので少し長めに待つ。2回目以降は待ち受け中の空き接続 */
+        AQSetSocketTimeouts(fd, (served == 0) ? AQ_IO_TIMEOUT_SECONDS : AQ_IDLE_TIMEOUT_SECONDS,
+                            AQ_IO_TIMEOUT_SECONDS);
+        [self aq_setKeepAlive:NO];
+        if ([self readRequestHeadFromSocket:fd method:&method path:&path headers:&headers pending:pending]) {
+            AQSetSocketTimeouts(fd, AQ_IO_TIMEOUT_SECONDS, AQ_IO_TIMEOUT_SECONDS);
+            /* HTTP/1.1で、相手が"Connection: close"と言っていなければ接続を続ける */
+            NSString *version = [headers objectForKey:@":version"];
+            NSString *connHdr = [[headers objectForKey:@"connection"] lowercaseString];
+            BOOL clientKeeps = [version isEqualToString:@"HTTP/1.1"] &&
+                               (connHdr == nil || [connHdr rangeOfString:@"close"].location == NSNotFound);
+            [self aq_setKeepAlive:(clientKeeps && served + 1 < AQ_MAX_REQUESTS_PER_CONNECTION)];
+            /* OPTIONSはクライアントが機能確認のため認証前に送ってくることが多いので許可する */
+            BOOL authorized = [method isEqualToString:@"OPTIONS"] ||
+                              [self checkAuth:headers method:method path:path];
+            NSMutableData *body = nil;
+            if (authorized) {
+                NSString *expect = [[headers objectForKey:@"expect"] lowercaseString];
+                if (expect != nil && [expect rangeOfString:@"100-continue"].location != NSNotFound) {
+                    [self sendBytes:[@"HTTP/1.1 100 Continue\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding]
+                           toSocket:fd];
+                }
+                /* PUTの本文はhandlePUT:がファイルへ直接流し込む。それ以外(PROPFIND/PROPPATCH/
+                   LOCKのXML)は小さいので、上限付きでメモリに読む */
+                if (![method isEqualToString:@"PUT"]) {
+                    body = [NSMutableData data];
+                    if (![self readBodyFromSocket:fd pending:pending headers:headers
+                                           toFile:-1 data:body limit:AQ_SMALL_BODY_LIMIT]) {
+                        [self aq_setKeepAlive:NO];
+                        [self sendSimpleStatus:@"400 Bad Request" toSocket:fd];
+                        authorized = NO;
+                        method = nil;
+                    }
+                }
             }
-            /* PUTの本文はhandlePUT:がファイルへ直接流し込む。それ以外(PROPFIND/PROPPATCH/
-               LOCKのXML)は小さいので、上限付きでメモリに読む */
-            if (![method isEqualToString:@"PUT"]) {
-                body = [NSMutableData data];
-                if (![self readBodyFromSocket:fd pending:pending headers:headers
-                                       toFile:-1 data:body limit:AQ_SMALL_BODY_LIMIT]) {
-                    [self sendSimpleStatus:@"400 Bad Request" toSocket:fd];
-                    authorized = NO;
-                    method = nil;
+            if (method == nil) {
+                /* 本文が読めなかった(400を返し済み) */
+            } else if (!authorized) {
+                [self recordAuthFailureForIP:clientIP];
+                [self aq_setKeepAlive:NO]; /* 401は従来どおり毎回切る(クライアントは認証付きでつなぎ直す) */
+                /* 小さな本文なら読み捨ててから401を返す(読まずに切ると相手には401が届かず
+                   接続エラーに見えることがある)。大きなPUTは読まずに切る */
+                [self readBodyFromSocket:fd pending:pending headers:headers
+                                  toFile:-1 data:nil limit:AQ_SMALL_BODY_LIMIT];
+                [self sendUnauthorized:fd];
+            } else {
+                NSString *depth = [headers objectForKey:@"depth"];
+                NSString *host = [headers objectForKey:@"host"];
+                if ([method isEqualToString:@"OPTIONS"]) {
+                    [self handleOPTIONS:fd];
+                } else if ([method isEqualToString:@"PROPFIND"]) {
+                    [self handlePROPFIND:path depth:(depth ? depth : @"1") host:host toSocket:fd];
+                } else if ([method isEqualToString:@"PROPPATCH"]) {
+                    [self handlePROPPATCH:path body:(body ? body : [NSData data]) host:host toSocket:fd];
+                } else if ([method isEqualToString:@"GET"]) {
+                    [self handleGET:path toSocket:fd includeBody:YES];
+                } else if ([method isEqualToString:@"HEAD"]) {
+                    [self handleGET:path toSocket:fd includeBody:NO];
+                } else if ([method isEqualToString:@"PUT"]) {
+                    [self handlePUT:path headers:headers pending:pending toSocket:fd];
+                } else if ([method isEqualToString:@"DELETE"]) {
+                    [self handleDELETE:path toSocket:fd];
+                } else if ([method isEqualToString:@"MKCOL"]) {
+                    [self handleMKCOL:path toSocket:fd];
+                } else if ([method isEqualToString:@"LOCK"]) {
+                    [self handleLOCK:path toSocket:fd];
+                } else if ([method isEqualToString:@"UNLOCK"]) {
+                    [self sendSimpleStatus:@"204 No Content" toSocket:fd];
+                } else {
+                    [self sendSimpleStatus:@"501 Not Implemented" toSocket:fd];
                 }
             }
         }
-        if (method == nil) {
-            /* 本文が読めなかった(400を返し済み) */
-        } else if (!authorized) {
-            [self recordAuthFailureForIP:clientIP];
-            /* 小さな本文なら読み捨ててから401を返す(読まずに切ると相手には401が届かず
-               接続エラーに見えることがある)。大きなPUTは読まずに切る */
-            [self readBodyFromSocket:fd pending:pending headers:headers
-                              toFile:-1 data:nil limit:AQ_SMALL_BODY_LIMIT];
-            [self sendUnauthorized:fd];
-        } else {
-            NSString *depth = [headers objectForKey:@"depth"];
-            NSString *host = [headers objectForKey:@"host"];
-            if ([method isEqualToString:@"OPTIONS"]) {
-                [self handleOPTIONS:fd];
-            } else if ([method isEqualToString:@"PROPFIND"]) {
-                [self handlePROPFIND:path depth:(depth ? depth : @"1") host:host toSocket:fd];
-            } else if ([method isEqualToString:@"PROPPATCH"]) {
-                [self handlePROPPATCH:path body:(body ? body : [NSData data]) host:host toSocket:fd];
-            } else if ([method isEqualToString:@"GET"]) {
-                [self handleGET:path toSocket:fd includeBody:YES];
-            } else if ([method isEqualToString:@"HEAD"]) {
-                [self handleGET:path toSocket:fd includeBody:NO];
-            } else if ([method isEqualToString:@"PUT"]) {
-                [self handlePUT:path headers:headers pending:pending toSocket:fd];
-            } else if ([method isEqualToString:@"DELETE"]) {
-                [self handleDELETE:path toSocket:fd];
-            } else if ([method isEqualToString:@"MKCOL"]) {
-                [self handleMKCOL:path toSocket:fd];
-            } else if ([method isEqualToString:@"LOCK"]) {
-                [self handleLOCK:path toSocket:fd];
-            } else if ([method isEqualToString:@"UNLOCK"]) {
-                [self sendSimpleStatus:@"204 No Content" toSocket:fd];
-            } else {
-                [self sendSimpleStatus:@"501 Not Implemented" toSocket:fd];
-            }
+
+        BOOL again = [self aq_keepAlive];
+        [reqPool release];
+        if (!again) {
+            break;
         }
+        served++;
     }
+    [pending release];
 
     if (useTLS) {
         [tlsConnectionsLock lock];
@@ -707,29 +858,30 @@ static BOOL AQGenerateAndSaveCertificate(void)
     [pool release];
 }
 
-/* リクエストの行とヘッダだけを読む。ヘッダと一緒に読んでしまった本文の先頭は
-   pendingOutに返し、本文そのものはreadBodyFromSocket:...で読む */
+/* リクエストの行とヘッダだけを読む。bufは接続全体の受信バッファで、前回の残りがあれば
+   それを先に使う。読んだヘッダ分はbufから取り除き、続く本文はbufに残す
+   (本文はreadBodyFromSocket:...で読む)。HTTPのバージョンはheaders[":version"]に入れる */
 - (BOOL)readRequestHeadFromSocket:(int)fd
                            method:(NSString **)methodOut
                              path:(NSString **)pathOut
                           headers:(NSDictionary **)headersOut
-                          pending:(NSMutableData **)pendingOut
+                          pending:(NSMutableData *)buf
 {
-    NSMutableData *buf = [NSMutableData data];
     uint8_t chunk[4096];
-    long headerEnd = -1;
+    long headerEnd = FindBytes((const uint8_t *)[buf bytes], (long)[buf length],
+                               (const uint8_t *)"\r\n\r\n", 4, 0);
 
     while (headerEnd < 0) {
+        if ([buf length] > 1024 * 1024) {
+            return NO; /* ヘッダが異常に長い */
+        }
         int n = [self aq_readSocket:fd buffer:chunk length:sizeof(chunk)];
         if (n <= 0) {
-            return NO;
+            return NO; /* 切断、または待ち時間の上限 */
         }
         [buf appendBytes:chunk length:n];
         headerEnd = FindBytes((const uint8_t *)[buf bytes], (long)[buf length],
                                (const uint8_t *)"\r\n\r\n", 4, 0);
-        if (headerEnd < 0 && [buf length] > 1024 * 1024) {
-            return NO;
-        }
     }
 
     NSData *headerData = [NSData dataWithBytes:[buf bytes] length:headerEnd];
@@ -752,6 +904,7 @@ static BOOL AQGenerateAndSaveCertificate(void)
     }
     NSString *method = [parts objectAtIndex:0];
     NSString *path = [parts objectAtIndex:1];
+    NSString *version = ([parts count] >= 3) ? [parts objectAtIndex:2] : @"HTTP/1.0";
     NSRange q = [path rangeOfString:@"?"];
     if (q.location != NSNotFound) {
         path = [path substringToIndex:q.location];
@@ -774,17 +927,12 @@ static BOOL AQGenerateAndSaveCertificate(void)
         [headers setObject:value forKey:key];
     }
 
-    long bodyStart = headerEnd + 4;
-    long alreadyRead = (long)[buf length] - bodyStart;
-    NSMutableData *pending = [NSMutableData data];
-    if (alreadyRead > 0) {
-        [pending appendBytes:(((const uint8_t *)[buf bytes]) + bodyStart) length:alreadyRead];
-    }
+    [headers setObject:version forKey:@":version"];
+    [buf replaceBytesInRange:NSMakeRange(0, (unsigned int)(headerEnd + 4)) withBytes:NULL length:0];
 
     if (methodOut) *methodOut = method;
     if (pathOut) *pathOut = path;
     if (headersOut) *headersOut = headers;
-    if (pendingOut) *pendingOut = pending;
     return YES;
 }
 
@@ -1008,7 +1156,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
 
 - (void)sendSimpleStatus:(NSString *)status toSocket:(int)fd
 {
-    NSString *head = [NSString stringWithFormat:@"HTTP/1.1 %@\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status];
+    NSString *head = [NSString stringWithFormat:@"HTTP/1.1 %@\r\nContent-Length: 0\r\n%@\r\n",
+                                                status, [self aq_connectionHeader]];
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
 }
 
@@ -1081,7 +1230,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
     [head appendString:@"MS-Author-Via: DAV\r\n"];
     [head appendString:@"Allow: OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, LOCK, UNLOCK\r\n"];
     [head appendString:@"Content-Length: 0\r\n"];
-    [head appendString:@"Connection: close\r\n\r\n"];
+    [head appendString:[self aq_connectionHeader]];
+    [head appendString:@"\r\n"];
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
 }
 
@@ -1168,7 +1318,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
     [head appendString:@"HTTP/1.1 207 Multi-Status\r\n"];
     [head appendString:@"Content-Type: text/xml; charset=\"utf-8\"\r\n"];
     [head appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[bodyData length]];
-    [head appendString:@"Connection: close\r\n\r\n"];
+    [head appendString:[self aq_connectionHeader]];
+    [head appendString:@"\r\n"];
 
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
     [self sendBytes:bodyData toSocket:fd];
@@ -1258,7 +1409,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
     [head appendString:@"HTTP/1.1 207 Multi-Status\r\n"];
     [head appendString:@"Content-Type: text/xml; charset=\"utf-8\"\r\n"];
     [head appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[bodyData length]];
-    [head appendString:@"Connection: close\r\n\r\n"];
+    [head appendString:[self aq_connectionHeader]];
+    [head appendString:@"\r\n"];
 
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
     [self sendBytes:bodyData toSocket:fd];
@@ -1303,7 +1455,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
     [head appendString:@"HTTP/1.1 207 Multi-Status\r\n"];
     [head appendString:@"Content-Type: text/xml; charset=\"utf-8\"\r\n"];
     [head appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[bodyData length]];
-    [head appendString:@"Connection: close\r\n\r\n"];
+    [head appendString:[self aq_connectionHeader]];
+    [head appendString:@"\r\n"];
 
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
     [self sendBytes:bodyData toSocket:fd];
@@ -1336,7 +1489,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
     [head appendString:@"HTTP/1.1 200 OK\r\n"];
     [head appendFormat:@"Content-Length: %llu\r\n", size];
     [head appendString:@"Content-Type: application/octet-stream\r\n"];
-    [head appendString:@"Connection: close\r\n\r\n"];
+    [head appendString:[self aq_connectionHeader]];
+    [head appendString:@"\r\n"];
 
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
     if (includeBody) {
@@ -1353,6 +1507,9 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
             [piece release];
             remaining -= (unsigned long long)n;
         }
+        if (remaining > 0) {
+            [self aq_setKeepAlive:NO]; /* 宣言した長さを送りきれなかった */
+        }
     }
     close(f);
 }
@@ -1367,6 +1524,7 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
 {
     NSString *localPath = [self localPathForWebDAVPath:path];
     if (localPath == nil) {
+        [self aq_setKeepAlive:NO]; /* 本文を読まずに返すので、この接続は続けられない */
         [self sendSimpleStatus:@"403 Forbidden" toSocket:fd];
         return;
     }
@@ -1381,11 +1539,15 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
         f = open([tmpPath UTF8String], O_WRONLY | O_CREAT | O_TRUNC, 0644);
     }
     if (f < 0) {
+        [self aq_setKeepAlive:NO];
         [self sendSimpleStatus:@"500 Internal Server Error" toSocket:fd];
         return;
     }
 
     BOOL ok = [self readBodyFromSocket:fd pending:pending headers:headers toFile:f data:nil limit:0];
+    if (!ok) {
+        [self aq_setKeepAlive:NO]; /* 本文の途中で失敗した。境目が分からないので切る */
+    }
     if (close(f) != 0) {
         ok = NO;
     }
@@ -1457,7 +1619,8 @@ static BOOL AQWriteAll(int fd, const uint8_t *buf, size_t len)
     [head appendString:@"Content-Type: text/xml; charset=\"utf-8\"\r\n"];
     [head appendFormat:@"Lock-Token: <%@>\r\n", token];
     [head appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[bodyData length]];
-    [head appendString:@"Connection: close\r\n\r\n"];
+    [head appendString:[self aq_connectionHeader]];
+    [head appendString:@"\r\n"];
 
     [self sendBytes:[head dataUsingEncoding:NSUTF8StringEncoding] toSocket:fd];
     [self sendBytes:bodyData toSocket:fd];

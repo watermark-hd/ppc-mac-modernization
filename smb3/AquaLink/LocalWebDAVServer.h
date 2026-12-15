@@ -10,6 +10,7 @@
     NSString *authUser;
     NSString *authPassword;
     int listenFd;
+    int listenFd6;            /* IPv6の待ち受け(使えない環境では-1) */
     int port;
     BOOL shouldRun;
 
@@ -32,7 +33,10 @@
 - (void)stop;
 - (int)port;
 
-- (void)acceptLoop;
+- (void)acceptLoop:(NSNumber *)listenFdNumber;
+- (void)aq_setKeepAlive:(BOOL)keep;
+- (BOOL)aq_keepAlive;
+- (NSString *)aq_connectionHeader;
 - (void)handleConnection:(NSDictionary *)connInfo;
 - (BOOL)isRateLimitedForIP:(NSString *)ip;
 - (void)recordAuthFailureForIP:(NSString *)ip;
@@ -42,7 +46,7 @@
                            method:(NSString **)methodOut
                              path:(NSString **)pathOut
                           headers:(NSDictionary **)headersOut
-                          pending:(NSMutableData **)pendingOut;
+                          pending:(NSMutableData *)buf;
 - (BOOL)readBodyFromSocket:(int)fd pending:(NSMutableData *)pending headers:(NSDictionary *)headers
                     toFile:(int)outFd data:(NSMutableData *)outData limit:(unsigned long long)limit;
 - (int)aq_readBuffered:(int)fd pending:(NSMutableData *)pending buffer:(uint8_t *)buf length:(int)len;
