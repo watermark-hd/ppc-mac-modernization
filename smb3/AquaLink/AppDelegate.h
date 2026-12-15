@@ -45,6 +45,7 @@ enum smb2_sec_compat {
     NSLock *smb2Lock;         /* smb2への全アクセスはこのロックを取ってから行う */
     unsigned int smb2Generation; /* 接続を作り直すたびに増やす(smb2Lock内で読み書き)。
                                     転送中に再接続されたら古いファイルハンドルを使わないための目印 */
+    NSString *statusAfterReload; /* 一覧の再読み込み後に「N 件」の代わりに出す文言(メインスレッド専用) */
     int transfersInProgress;  /* 実行中のダウンロード/アップロードの数(メインスレッドでのみ増減) */
     NSString *currentServer;
     NSString *currentShare;
@@ -154,7 +155,8 @@ enum smb2_sec_compat {
 - (void)showTransferProgress:(NSDictionary *)progress;
 - (void)transferStarted;
 - (void)transferEnded;
-- (BOOL)uploadLocalPath:(NSString *)localPath toRemotePath:(NSString *)remotePath;
+- (BOOL)uploadLocalPath:(NSString *)localPath toRemotePath:(NSString *)remotePath
+                  error:(NSString **)errorOut;
 - (void)uploadFiles:(NSArray *)localPaths;
 - (void)uploadFinished:(NSDictionary *)result;
 

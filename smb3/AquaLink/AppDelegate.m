@@ -92,6 +92,9 @@ static NSDictionary *EnglishTranslations(void)
             @"Downloading %@  %@", UTF8("ダウンロード中: %@  %@"),
             @"Uploading %@  %d%% (%@ / %@)", UTF8("アップロード中: %@  %d%% (%@ / %@)"),
             @"Downloaded %@", UTF8("%@ をダウンロードしました"),
+            @"Failed to upload %d item(s): you do not have permission to write to this shared folder. (Details: %@)",
+                UTF8("%d件のアップロードに失敗しました: この共有フォルダに書き込む権限がありません。(詳細: %@)"),
+            @"Failed to upload %d item(s) (Details: %@)", UTF8("%d件のアップロードに失敗しました(詳細: %@)"),
             @"Downloaded %lu items", UTF8("%lu 件をダウンロードしました"),
             @"A file transfer is in progress", UTF8("ファイルの転送中です"),
             @"Please quit again after the transfer finishes.", UTF8("転送が終わってから、もう一度終了してください。"),
@@ -1704,7 +1707,14 @@ static NSString *AQURLEncode(NSString *s)
 
     [tableView reloadData];
     [pathLabel setStringValue:AQBreadcrumb(currentShare, path)];
-    [statusLabel setStringValue:[NSString stringWithFormat:L("%lu 件"), (unsigned long)[entries count]]];
+    if (statusAfterReload != nil) {
+        /* アップロード失敗の知らせなどを「N 件」で上書きして消さない */
+        [statusLabel setStringValue:statusAfterReload];
+        [statusAfterReload release];
+        statusAfterReload = nil;
+    } else {
+        [statusLabel setStringValue:[NSString stringWithFormat:L("%lu 件"), (unsigned long)[entries count]]];
+    }
 }
 
 /* ============ 一覧のソート(ヘッダクリック) ============ */
@@ -2257,6 +2267,7 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
 
     int successCount = 0;
     int failCount = 0;
+    NSString *firstError = nil;
     NSEnumerator *e = [localPaths objectEnumerator];
     NSString *localPath;
     while ((localPath = [e nextObject])) {
@@ -2264,16 +2275,21 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
         NSString *remotePath = ([currentPath length] > 0)
             ? [NSString stringWithFormat:@"%@/%@", currentPath, filename]
             : filename;
-        if ([self uploadLocalPath:localPath toRemotePath:remotePath]) {
+        NSString *err = nil;
+        if ([self uploadLocalPath:localPath toRemotePath:remotePath error:&err]) {
             successCount++;
         } else {
             failCount++;
+            if (firstError == nil && err != nil) {
+                firstError = err;
+            }
         }
     }
 
     NSDictionary *result = [NSDictionary dictionaryWithObjectsAndKeys:
                              [NSNumber numberWithInt:successCount], @"success",
-                             [NSNumber numberWithInt:failCount], @"fail", nil];
+                             [NSNumber numberWithInt:failCount], @"fail",
+                             (firstError ? firstError : @""), @"error", nil];
     [self performSelectorOnMainThread:@selector(uploadFinished:) withObject:result waitUntilDone:NO];
 
     [pool release];
@@ -2284,7 +2300,22 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
     [self transferEnded];
     int fail = [[result objectForKey:@"fail"] intValue];
     if (fail > 0) {
-        [statusLabel setStringValue:[NSString stringWithFormat:L("%d件のアップロードに失敗しました"), fail]];
+        /* 以前はこの直後の一覧の再読み込みで「N 件」に上書きされ、失敗が一瞬しか見えなかった。
+           再読み込みの後もこの文言を残す */
+        NSString *raw = [result objectForKey:@"error"];
+        NSString *message;
+        if ([[raw lowercaseString] rangeOfString:@"access_denied"].location != NSNotFound) {
+            message = [NSString stringWithFormat:
+                L("%d件のアップロードに失敗しました: この共有フォルダに書き込む権限がありません。(詳細: %@)"),
+                fail, raw];
+        } else if ([raw length] > 0) {
+            message = [NSString stringWithFormat:L("%d件のアップロードに失敗しました(詳細: %@)"), fail, raw];
+        } else {
+            message = [NSString stringWithFormat:L("%d件のアップロードに失敗しました"), fail];
+        }
+        [statusLabel setStringValue:message];
+        [statusAfterReload release];
+        statusAfterReload = [message retain];
     }
     [NSThread detachNewThreadSelector:@selector(navigateThread:) toTarget:self withObject:currentPath];
 }
@@ -2292,6 +2323,7 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
 /* バックグラウンドスレッドから呼ばれる。ダウンロードと同じく、ファイル全体を
    メモリに読み込まずに64KBずつ送り、ロックはチャンクごとに取り直す */
 - (BOOL)uploadLocalPath:(NSString *)localPath toRemotePath:(NSString *)remotePath
+                  error:(NSString **)errorOut
 {
     NSString *name = [localPath lastPathComponent];
     NSDictionary *attrs = [[NSFileManager defaultManager] fileAttributesAtPath:localPath traverseLink:YES];
@@ -2299,6 +2331,7 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
 
     FILE *fp = fopen([localPath fileSystemRepresentation], "rb");
     if (fp == NULL) {
+        if (errorOut) *errorOut = [NSString stringWithUTF8String:strerror(errno)];
         return NO;
     }
 
@@ -2307,8 +2340,12 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
     unsigned int gen = smb2Generation;
     struct smb2fh *fh = (ctx != NULL)
         ? smb2_open(ctx, [remotePath UTF8String], O_WRONLY | O_CREAT | O_TRUNC) : NULL;
+    NSString *openError = (fh == NULL && ctx != NULL) ? UTF8(smb2_get_error(ctx)) : nil;
     [smb2Lock unlock];
     if (fh == NULL) {
+        /* 失敗の理由(例: STATUS_ACCESS_DENIED)を画面とconsole.logの両方に残す */
+        NSLog(@"AquaLink: upload %@ failed to open: %@", remotePath, openError);
+        if (errorOut) *errorOut = openError;
         fclose(fp);
         return NO;
     }
@@ -2337,6 +2374,9 @@ static NSDictionary *AQProgressInfo(const char *formatWithTotal, NSString *name,
         while (offset < got) {
             int n = smb2_write(ctx, fh, buf + offset, (uint32_t)(got - offset));
             if (n <= 0) {
+                NSString *writeError = UTF8(smb2_get_error(ctx));
+                NSLog(@"AquaLink: upload %@ failed to write: %@", remotePath, writeError);
+                if (errorOut) *errorOut = writeError;
                 ok = NO;
                 break;
             }

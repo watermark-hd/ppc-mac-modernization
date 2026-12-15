@@ -537,6 +537,9 @@ static NSString *URLEncodePathComponent(NSString *s)
     [lock lock];
     struct smb2fh *fh = smb2_open(ctx, [smbPath UTF8String], O_WRONLY | O_CREAT | O_TRUNC);
     if (fh == NULL) {
+        /* 失敗の理由(例: STATUS_ACCESS_DENIED)をconsole.logに残す。Finderには500しか
+           伝わらず「項目名が長すぎるか、無効な文字」という見当違いの表示になるため */
+        NSLog(@"AquaLink: PUT %@ failed to open: %s", smbPath, smb2_get_error(ctx));
         [lock unlock];
         [self sendSimpleStatus:@"500 Internal Server Error" toSocket:fd];
         return;
@@ -551,6 +554,7 @@ static NSString *URLEncodePathComponent(NSString *s)
         uint32_t chunkSize = (remaining > 65536) ? 65536 : (uint32_t)remaining;
         int n = smb2_write(ctx, fh, bytes + offset, chunkSize);
         if (n <= 0) {
+            NSLog(@"AquaLink: PUT %@ failed to write: %s", smbPath, smb2_get_error(ctx));
             ok = NO;
             break;
         }
