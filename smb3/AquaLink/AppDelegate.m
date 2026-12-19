@@ -56,6 +56,7 @@ static NSDictionary *EnglishTranslations(void)
     if (table == nil) {
         table = [[NSDictionary alloc] initWithObjectsAndKeys:
             @"Share Settings...", UTF8("共有設定..."),
+            @"Hide AquaLink", UTF8("AquaLinkを隠す"),
             @"Quit AquaLink", UTF8("AquaLinkを終了"),
             @"Username", UTF8("ユーザー名"),
             @"Address (no smb:// needed)", UTF8("アドレス(smb://は不要)"),
@@ -764,6 +765,13 @@ static NSString *AQURLEncode(NSString *s)
     [shareMenuItem setTarget:self];
     [appMenu addItem:shareMenuItem];
     [shareMenuItem release];
+    /* 手組みのメニューバーなので、この項目が無いと⌘Hが効かない */
+    NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:L("AquaLinkを隠す")
+                                                        action:@selector(hide:)
+                                                 keyEquivalent:@"h"];
+    [hideItem setTarget:NSApp];
+    [appMenu addItem:hideItem];
+    [hideItem release];
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:L("AquaLinkを終了")
                                                         action:@selector(terminate:)
                                                  keyEquivalent:@"q"];
@@ -826,8 +834,9 @@ static NSString *AQURLEncode(NSString *s)
                                               defer:NO];
     [window setTitle:@"AquaLink"];
     [window setMinSize:NSMakeSize(620, 400)];
-    /* 終了を中止した時に閉じたウィンドウを再表示するため、閉じても解放しない */
     [window setReleasedWhenClosed:NO];
+    /* ×ボタンをwindowShouldClose:で受けるため */
+    [window setDelegate:self];
 
     NSView *content = [window contentView];
     float h = frame.size.height;
@@ -1319,9 +1328,30 @@ static NSString *AQURLEncode(NSString *s)
     [pool release];
 }
 
+/* 終了は⌘Qかメニューの「AquaLinkを終了」だけ。マウントや共有は、ウィンドウを
+   片付けても続いていてほしいため */
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app
 {
-    return YES;
+    return NO;
+}
+
+/* メインウィンドウの×は、閉じずに⌘Hと同じ「隠す」にする。Dockアイコンの
+   クリックや⌘Tabで、OSの標準動作としてそのまま元に戻る。
+   (delegateを設定しているのはメインウィンドウだけなので、共有設定などの
+   ウィンドウの×は今まで通りそのウィンドウだけが閉じる) */
+- (BOOL)windowShouldClose:(id)sender
+{
+    [NSApp hide:sender];
+    return NO;
+}
+
+/* 隠れている間にバックグラウンド処理の結果で警告を出すと、見えないまま
+   返事待ちになってしまう。警告を出す前に呼んで、隠れていれば表示に戻す */
+- (void)unhideForAlert
+{
+    if ([NSApp isHidden]) {
+        [NSApp unhide:nil];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note
@@ -1625,6 +1655,7 @@ static NSString *AQURLEncode(NSString *s)
        前の接続はもう無い。タイトルバーを素のアプリ名に戻す。 */
     [window setTitle:@"AquaLink"];
 
+    [self unhideForAlert];
     NSAlert *alert = [[NSAlert alloc] init];
     [alert setMessageText:L("接続に失敗しました")];
     [alert setInformativeText:message];
@@ -3022,6 +3053,7 @@ static BOOL AQMountWebdavHasSetuid(void)
     [mountButton setEnabled:YES];
     [mountButton setTitle:L("Finderに接続")];
 
+    [self unhideForAlert];
     NSAlert *alert = [[NSAlert alloc] init];
     [alert setMessageText:L("Finderへの接続に失敗しました")];
     [alert setInformativeText:message];
@@ -3207,6 +3239,7 @@ static BOOL AQIsSystemQuitEvent(void)
         [statusLabel setStringValue:detail];
     }
 
+    [self unhideForAlert];
     [window makeKeyAndOrderFront:nil];
     NSAlert *alert = [[NSAlert alloc] init];
     [alert setMessageText:title];
@@ -3603,6 +3636,7 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
         return YES;
     }
 
+    [self unhideForAlert];
     NSAlert *alert = [[NSAlert alloc] init];
     [alert setMessageText:L("初回の準備が必要です")];
     [alert setInformativeText:L("マウントしたフォルダを、「取り外す」やAquaLinkの終了時に確実に取り外せるようにするため、初回だけ管理者権限で小さな専用プログラムを準備します。次回以降はこの確認は出ません。")];
@@ -3644,6 +3678,7 @@ static NSString *AQReplaceAll(NSString *source, NSString *target, NSString *repl
    (アイコンが見た目上残るだけ)。 */
 - (void)refreshFinderVolumeIconsAskingIfNeeded
 {
+    [self unhideForAlert];
     NSAlert *alert = [[NSAlert alloc] init];
     [alert setMessageText:L("Finderを再起動しますか?")];
     [alert setInformativeText:L("取り外しは完了していますが、デスクトップのアイコンは見た目上残ったままです。消すにはFinderの再起動が必要です。AquaLinkや他のアプリには影響ありませんが、今開いているFinderのウィンドウは一旦閉じます。")];
